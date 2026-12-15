@@ -459,6 +459,7 @@ var {
     if (typeof view?.save === "function")
       await view.save();
     if (snapshot === null || !file || owned === null ||
+      owned === snapshot ||
       typeof vault?.process !== "function")
       return false;
     let written = false;
@@ -1096,6 +1097,21 @@ var {
       this.sessionList = new Set();
       this.previewWaits = new WeakMap();
       this.nodeCanvases = new WeakMap();
+      this._styledSizers = new WeakSet();
+      this._measureContext = null;
+    }
+
+    getMeasureContext() {
+      if (this._measureContext) return this._measureContext;
+      if (typeof document === "undefined" || typeof document.createElement !== "function")
+        return null;
+      try {
+        const canvas = document.createElement("canvas");
+        this._measureContext = canvas.getContext?.("2d") || null;
+      } catch (_) {
+        this._measureContext = null;
+      }
+      return this._measureContext;
     }
 
     createSession(canvas) {
@@ -1302,6 +1318,9 @@ var {
     applyPreviewGeometry(sizer) {
       if (!sizer?.style)
         return;
+      if (this._styledSizers.has(sizer))
+        return;
+      this._styledSizers.add(sizer);
       sizer.style.setProperty("box-sizing", "border-box");
       sizer.style.setProperty("padding", "var(--size-4-1)");
       sizer.style.setProperty("flex", "0 0 auto");
@@ -1604,23 +1623,31 @@ var {
       }
       if (truncated) return preferredMax;
 
-      let measure = (value) => value.length * 9.5;
+      let rawMeasure = (value) => value.length * 9.5;
       let horizontalChrome = 52;
       try {
-        const canvas = document.createElement("canvas");
-        const context = canvas.getContext?.("2d");
+        const context = this.getMeasureContext();
         if (context) {
           const sizer = node ? this.getPreviewSizer(node) : null;
           const view = sizer?.ownerDocument?.defaultView || document.defaultView;
           const style = sizer && view?.getComputedStyle ? view.getComputedStyle(sizer) : null;
           context.font = style?.font || `${style?.fontWeight || 400} ${style?.fontSize || "16px"} ${style?.fontFamily || "sans-serif"}`;
-          measure = (value) => context.measureText(value).width;
+          rawMeasure = (value) => context.measureText(value).width;
           const paddingLeft = Number.parseFloat(style?.paddingLeft || "0") || 0;
           const paddingRight = Number.parseFloat(style?.paddingRight || "0") || 0;
           const chrome = node ? this.getPreviewChromeWidth(node) || 0 : 0;
           horizontalChrome = Math.max(24, paddingLeft + paddingRight) + chrome;
         }
       } catch (_) {}
+      const widthCache = new Map();
+      const measure = (value) => {
+        let cached = widthCache.get(value);
+        if (cached === undefined) {
+          cached = rawMeasure(value);
+          widthCache.set(value, cached);
+        }
+        return cached;
+      };
 
       const spaceWidth = measure(" ");
       let naturalWidth = minWidth;
@@ -1768,10 +1795,10 @@ var {
       };
     }
 
-    measure(node, canvas = this.nodeCanvases.get(node) || this.plugin?.interceptedCanvas || null) {
-      const groupIds = typeof this.getGroupIds === "function"
+    measure(node, canvas = this.nodeCanvases.get(node) || this.plugin?.interceptedCanvas || null, precomputedGroupIds = null) {
+      const groupIds = precomputedGroupIds || (typeof this.getGroupIds === "function"
         ? this.getGroupIds(canvas)
-        : new Set();
+        : new Set());
       if (!isTextTopicCard(node, groupIds))
         return { width: node.width, height: node.height };
       // Link topics show a fixed-size preview card instead of their Markdown.
@@ -1857,15 +1884,24 @@ var {
     }
 
     apply(canvas, nodes, relayout = false, layoutOptions = {}) {
-      const changed = [];
+      const groupIds = typeof this.getGroupIds === "function"
+        ? this.getGroupIds(canvas)
+        : new Set();
+      // Read-phase first, write-phase second to prevent interleaved DOM layout thrashing.
+      const updates = [];
       for (const node of nodes) {
         if (!node || node.isEditing)
           continue;
-        const target = this.measure(node, canvas);
+        const target = this.measure(node, canvas, groupIds);
         if (target?.unavailable) continue;
         if (Math.abs(target.width - node.width) <= 1 && Math.abs(target.height - node.height) <= 1)
           continue;
-        node.moveAndResize({ x: node.x, y: node.y, width: target.width, height: target.height });
+        updates.push({ node, width: target.width, height: target.height });
+      }
+      const changed = [];
+      for (let i = 0; i < updates.length; i++) {
+        const { node, width, height } = updates[i];
+        node.moveAndResize({ x: node.x, y: node.y, width, height });
         changed.push(node);
       }
       if (changed.length > 0) {
@@ -1958,20 +1994,43 @@ var {
         && this.plugin.isMindmapCanvas(canvas);
 
       const recordCompletedSizing = (measuredIds) => {
-        const data = canvas.getData();
-        const stored = new Set(Array.isArray(data.mindmapPendingResize) ? data.mindmapPendingResize : []);
+        const hasRawData = canvas.data && typeof canvas.data === "object";
+        const data = hasRawData ? canvas.data : canvas.getData();
+        const hadPending = Array.isArray(data.mindmapPendingResize) && data.mindmapPendingResize.length > 0;
+        const stored = new Set(hadPending ? data.mindmapPendingResize : []);
         for (const node of requested)
           stored.add(node.id);
         for (const id of measuredIds)
           stored.delete(id);
-        if (stored.size > 0) {
-          data.mindmapPendingResize = Array.from(stored);
+        const versionMatches = data.mindmapLayoutVersion === CARD_LAYOUT_VERSION;
+        const nextPending = stored.size > 0 ? Array.from(stored) : null;
+        const pendingUnchanged = (!hadPending && !nextPending) || (
+          hadPending && nextPending &&
+          nextPending.length === data.mindmapPendingResize.length &&
+          nextPending.every((id, idx) => data.mindmapPendingResize[idx] === id)
+        );
+        if (versionMatches && pendingUnchanged)
+          return false;
+        if (nextPending) {
+          data.mindmapPendingResize = nextPending;
         } else {
           delete data.mindmapPendingResize;
           data.mindmapLayoutVersion = CARD_LAYOUT_VERSION;
         }
-        canvas.setData(data);
+        // Never call canvas.setData() while a user is actively editing another card,
+        // because Obsidian Canvas reconciles the full view and can disrupt cursor focus.
+        let anyEditing = false;
+        for (const n of canvas.nodes?.values?.() || []) {
+          if (n?.isEditing) {
+            anyEditing = true;
+            break;
+          }
+        }
+        if (!anyEditing || !hasRawData) {
+          canvas.setData(data);
+        }
         canvas.requestSave();
+        return true;
       };
 
       // Preserve the currently drawn graph until the exact pass is ready. This
@@ -2014,28 +2073,37 @@ var {
           node.moveAndResize({ x: node.x, y: node.y, width: target.width, height: target.height });
           changed.push(node);
         }
-        recordCompletedSizing(appliedIds);
+        const metadataChanged = recordCompletedSizing(appliedIds);
         if (appliedIds.length === 0) {
           finish(SIZING_STATUS.UNAVAILABLE, measurements);
           return;
         }
+        const asynchronousNodes = requested.filter((node) => hasAsyncRenderableContent(node.text));
         if (changed.length > 0)
           canvas.requestSave();
-        this.plugin.layoutEngine.layout(canvas, effectiveLayoutOptions);
-        this.plugin.updateGroupBounds(canvas);
-        for (const delay of [120, 280, 600])
-          this.scheduleSessionTimeout(
-            session,
-            `retry:${delay}`,
-            () => this.resizeNodesRetry(canvas, requested, effectiveLayoutOptions),
-            delay
-          );
+        if (changed.length > 0 || metadataChanged) {
+          this.plugin.layoutEngine.layout(canvas, effectiveLayoutOptions);
+          this.plugin.updateGroupBounds(canvas);
+        }
+        if (changed.length > 0 || asynchronousNodes.length > 0) {
+          const retryTargets = asynchronousNodes.length > 0 ? requested : changed;
+          for (const delay of [120, 280, 600])
+            this.scheduleSessionTimeout(
+              session,
+              `retry:${delay}`,
+              () => this.resizeNodesRetry(canvas, retryTargets, effectiveLayoutOptions),
+              delay
+            );
+        }
         const measured = result(SIZING_STATUS.MEASURED, measurements);
-        if (onSettled)
-          this.scheduleSessionTimeout(session, "settled", () => onSettled(measured), 650);
+        if (onSettled) {
+          if (changed.length > 0 || asynchronousNodes.length > 0)
+            this.scheduleSessionTimeout(session, "settled", () => onSettled(measured), 650);
+          else
+            onSettled(measured);
+        }
         // Plain Markdown is now final and remains entirely cache-driven. Observe
         // only embeds whose intrinsic size can genuinely change after rendering.
-        const asynchronousNodes = requested.filter((node) => hasAsyncRenderableContent(node.text));
         if (asynchronousNodes.length > 0)
           this.watchCanvas(canvas, asynchronousNodes);
         finish(SIZING_STATUS.MEASURED, measurements);
@@ -2077,6 +2145,8 @@ var {
       const dirtyIds = new Set();
       const layoutIds = new Set();
       const liveSizers = new Map();
+      const sizerToNodeId = new WeakMap();
+      const consecutiveResizes = new Map();
       const liveNodes = new Map();
       const nodeIframes = new Map();
       const iframeRecords = new Map();
@@ -2193,19 +2263,26 @@ var {
             continue;
           }
           observeNode(node, sizer);
-          const target = this.measure(node, canvas);
+          const target = this.measure(node, canvas, groupIds);
           if (target?.unavailable) {
             dirtyIds.add(id);
             continue;
           }
-          if (Math.abs(target.width - node.width) <= 1 && Math.abs(target.height - node.height) <= 1)
+          const widthChanged = Math.abs(target.width - node.width) > 1;
+          const heightChanged = Math.abs(target.height - node.height) > 1;
+          if (!widthChanged && !heightChanged) {
+            consecutiveResizes.delete(id);
             continue;
+          }
+          const count = (consecutiveResizes.get(id) || 0) + 1;
+          consecutiveResizes.set(id, count);
           node.moveAndResize({ x: node.x, y: node.y, width: target.width, height: target.height });
           changed.push(node);
           layoutIds.add(id);
-          // Width changes alter Markdown wrapping. Remeasure from the next
-          // rendered frame instead of predicting the resulting height.
-          dirtyIds.add(id);
+          // Width changes alter Markdown wrapping; remeasure once more (bounded
+          // to prevent subpixel oscillation loops).
+          if (widthChanged && count < 3)
+            dirtyIds.add(id);
         }
         if (changed.length > 0) {
           canvas.requestSave();
@@ -2288,6 +2365,7 @@ var {
             } catch (_) {}
           }
           liveSizers.set(node.id, sizer);
+          if (sizer && typeof sizer === "object") sizerToNodeId.set(sizer, node.id);
         }
         if (observeNodeDocument(node))
           return;
@@ -2300,18 +2378,34 @@ var {
         }
       };
 
-      outerMutationObserver = new MutationObserver(() => queueScan(null, true));
+      outerMutationObserver = new MutationObserver((records) => {
+        if (Array.isArray(records) && records.length > 0) {
+          let relevant = false;
+          for (let i = 0; i < records.length; i++) {
+            if (!records[i].target?.closest?.(".cm-editor")) {
+              relevant = true;
+              break;
+            }
+          }
+          if (!relevant) return;
+        }
+        queueScan(null, true);
+      });
       outerMutationObserver.observe(wrapper, { childList: true, subtree: true });
       this.plugin.pendingObservers?.add(outerMutationObserver);
       if (typeof ResizeObserver !== "undefined") {
         outerResizeObserver = new ResizeObserver((entries) => {
+          let any = false;
           for (const entry of entries) {
-            for (const [id, sizer] of liveSizers) {
-              if (sizer === entry.target)
-                dirtyIds.add(id);
+            const id = entry.target && typeof entry.target === "object"
+              ? sizerToNodeId.get(entry.target)
+              : null;
+            if (id) {
+              dirtyIds.add(id);
+              any = true;
             }
           }
-          queueScan();
+          if (any) queueScan();
         });
         this.plugin.pendingObservers?.add(outerResizeObserver);
       }
@@ -43174,8 +43268,15 @@ var {
   });
 
   // lib/vector-pdf-entry.js
-  var { jsPDF } = (init_jspdf_es_min(), __toCommonJS(jspdf_es_min_exports));
-  init_svg2pdf_es_min();
+  var cachedJsPdf = null;
+  function loadJsPdf() {
+    if (!cachedJsPdf) {
+      const { jsPDF } = (init_jspdf_es_min(), __toCommonJS(jspdf_es_min_exports));
+      init_svg2pdf_es_min();
+      cachedJsPdf = jsPDF;
+    }
+    return cachedJsPdf;
+  }
   var MICRONS_PER_POINT = 25400 / 72;
   async function renderSvgToPdf(svgInfo, pageSize, ownerDocument, options = {}) {
     if (!ownerDocument?.defaultView?.DOMParser)
@@ -43191,7 +43292,8 @@ var {
       fallback.setAttribute("opacity", "1");
     const width = pageSize.width / MICRONS_PER_POINT;
     const height = pageSize.height / MICRONS_PER_POINT;
-    const pdf = new jsPDF({
+    const JsPDF = loadJsPdf();
+    const pdf = new JsPDF({
       orientation: width >= height ? "landscape" : "portrait",
       unit: "pt",
       format: [width, height],
@@ -43412,6 +43514,7 @@ var ExportMindMapModal = createExportMindMapModal(import_obsidian5.Modal);
 var {
   CanvasAPI,
   findNodeFromEvent,
+  findNodeByElement,
   genId
 } = (() => {
   "use strict";
@@ -43425,29 +43528,91 @@ var {
   	return typeof id === 'string' && id.length > 0 ? id : null;
   }
 
+  function isHiddenCanvasNode(node) {
+  	const element = node?.nodeEl;
+  	if (element) {
+  		if (element.hasClass?.('tomindmap-collapsed-hidden') || element.classList?.contains?.('tomindmap-collapsed-hidden'))
+  			return true;
+  		const shell = element.closest?.('.canvas-node');
+  		if (shell && shell !== element && (shell.hasClass?.('tomindmap-collapsed-hidden') || shell.classList?.contains?.('tomindmap-collapsed-hidden')))
+  			return true;
+  		return false;
+  	}
+  	const container = node?.containerEl;
+  	if (!container) return false;
+  	if (container.hasClass?.('tomindmap-collapsed-hidden') || container.classList?.contains?.('tomindmap-collapsed-hidden'))
+  		return true;
+  	const shell = container.closest?.('.canvas-node');
+  	return Boolean(shell && shell !== container && (shell.hasClass?.('tomindmap-collapsed-hidden') || shell.classList?.contains?.('tomindmap-collapsed-hidden')));
+  }
+
+  function isCollapsedTopicNode(node, rawCollapsedMap) {
+  	if (!node) return false;
+  	const u = node.unknownData;
+  	if (u && typeof u === 'object') {
+  		if (u.collapsed !== undefined) return u.collapsed === true;
+  		if (node.collapsed !== undefined) return node.collapsed === true;
+  		if (rawCollapsedMap && rawCollapsedMap.has(node.id)) return rawCollapsedMap.get(node.id) === true;
+  		return false;
+  	}
+  	if (node.collapsed !== undefined) return node.collapsed === true;
+  	if (rawCollapsedMap && rawCollapsedMap.has(node.id)) return rawCollapsedMap.get(node.id) === true;
+  	if (typeof node.getData === 'function') {
+  		try {
+  			const data = node.getData();
+  			if (data && typeof data === 'object' && data.collapsed !== undefined)
+  				return data.collapsed === true;
+  		} catch (_) {}
+  	}
+  	return false;
+  }
+
+  function buildRawCollapsedMap(canvas) {
+  	const rawNodes = Array.isArray(canvas?.data?.nodes) ? canvas.data.nodes : null;
+  	if (!rawNodes || rawNodes.length === 0) return null;
+  	let map = null;
+  	for (const raw of rawNodes) {
+  		if (!raw || typeof raw.id !== 'string') continue;
+  		const val = raw.unknownData?.collapsed !== undefined ? raw.unknownData.collapsed : raw.collapsed;
+  		if (typeof val === 'boolean') {
+  			if (!map) map = new Map();
+  			map.set(raw.id, val);
+  		}
+  	}
+  	return map;
+  }
+
   class CanvasGraphQuery {
   	constructor(canvas, revision) {
   		this.canvas = canvas;
   		this.revision = revision;
   		this.nodeCount = canvas?.nodes?.size || 0;
   		this.edgeCount = canvas?.edges?.size || 0;
-  		this.forest = buildForest(canvas);
+  		this.groupIds = getGroupIds(canvas);
+  		this.forest = buildForest(canvas, { groupIds: this.groupIds });
   		this.treeNodes = new Map();
   		this.roots = new Map();
   		this.incomingEdges = new Map();
   		this.outgoingEdges = new Map();
   		for (const edge of canvas?.edges?.values?.() || []) {
-  			const fromId = graphNodeId(edge?.from?.node);
-  			const toId = graphNodeId(edge?.to?.node);
+  			if (!edge) continue;
+  			const fromId = graphNodeId(edge.from?.node) || graphNodeId(edge.fromNode) || graphNodeId(edge.from?.id);
+  			const toId = graphNodeId(edge.to?.node) || graphNodeId(edge.toNode) || graphNodeId(edge.to?.id);
   			if (fromId) {
-  				const edges = this.outgoingEdges.get(fromId) || [];
+  				let edges = this.outgoingEdges.get(fromId);
+  				if (!edges) {
+  					edges = [];
+  					this.outgoingEdges.set(fromId, edges);
+  				}
   				edges.push(edge);
-  				this.outgoingEdges.set(fromId, edges);
   			}
   			if (toId) {
-  				const edges = this.incomingEdges.get(toId) || [];
+  				let edges = this.incomingEdges.get(toId);
+  				if (!edges) {
+  					edges = [];
+  					this.incomingEdges.set(toId, edges);
+  				}
   				edges.push(edge);
-  				this.incomingEdges.set(toId, edges);
   			}
   		}
   		const pending = [];
@@ -43523,9 +43688,95 @@ var {
   		return result;
   	}
 
-  	visibleForest() {
-  		return buildForest(this.canvas, { includeHidden: false });
+  	visibleDescendantsOf(node) {
+  		const root = this.treeNodeOf(node);
+  		if (!root) return [];
+  		const rawCollapsedMap = buildRawCollapsedMap(this.canvas);
+  		if (isCollapsedTopicNode(root.canvasNode, rawCollapsedMap)) return [];
+  		const result = [];
+  		const stack = [...root.children].reverse();
+  		while (stack.length > 0) {
+  			const treeNode = stack.pop();
+  			if (!treeNode || isHiddenCanvasNode(treeNode.canvasNode)) continue;
+  			result.push(treeNode.canvasNode);
+  			if (isCollapsedTopicNode(treeNode.canvasNode, rawCollapsedMap)) continue;
+  			for (let index = treeNode.children.length - 1; index >= 0; index--)
+  				stack.push(treeNode.children[index]);
+  		}
+  		return result;
   	}
+
+  	visibleForest() {
+  		const rawCollapsedMap = buildRawCollapsedMap(this.canvas);
+  		const projected = [];
+  		for (const root of this.forest) {
+  			if (!root || isHiddenCanvasNode(root.canvasNode)) continue;
+  			const rootClone = {
+  				id: root.id,
+  				canvasNode: root.canvasNode,
+  				parent: null,
+  				children: [],
+  				depth: root.depth,
+  				siblingIndex: root.siblingIndex,
+  				direction: root.direction
+  			};
+  			projected.push(rootClone);
+  			const stack = [{ source: root, clone: rootClone }];
+  			while (stack.length > 0) {
+  				const { source, clone } = stack.pop();
+  				if (source.children.length === 0) continue;
+  				if (isCollapsedTopicNode(source.canvasNode, rawCollapsedMap)) continue;
+  				for (let index = 0; index < source.children.length; index++) {
+  					const child = source.children[index];
+  					if (!child || isHiddenCanvasNode(child.canvasNode)) continue;
+  					const childClone = {
+  						id: child.id,
+  						canvasNode: child.canvasNode,
+  						parent: clone,
+  						children: [],
+  						depth: child.depth,
+  						siblingIndex: clone.children.length,
+  						direction: child.direction
+  					};
+  					clone.children.push(childClone);
+  					if (child.children.length > 0) {
+  						stack.push({ source: child, clone: childClone });
+  					}
+  				}
+  			}
+  		}
+  		return projected;
+  	}
+  }
+
+  const canvasNodeElementIndex = new WeakMap();
+
+  function getCanvasNodeElementMap(canvas) {
+  	const size = canvas?.nodes?.size || 0;
+  	let entry = canvasNodeElementIndex.get(canvas);
+  	if (entry && entry.size === size) return entry.map;
+  	const map = new WeakMap();
+  	for (const node of canvas?.nodes?.values?.() || []) {
+  		if (node?.nodeEl && typeof node.nodeEl === 'object') map.set(node.nodeEl, node);
+  		if (node?.containerEl && typeof node.containerEl === 'object') map.set(node.containerEl, node);
+  	}
+  	entry = { size, map };
+  	canvasNodeElementIndex.set(canvas, entry);
+  	return map;
+  }
+
+  function findNodeByElement(canvas, cardEl) {
+  	if (!cardEl || !canvas?.nodes) return null;
+  	const map = getCanvasNodeElementMap(canvas);
+  	const cached = map.get(cardEl);
+  	if (cached && canvas.nodes.get(cached.id) === cached) return cached;
+  	for (const node of canvas.nodes.values()) {
+  		if (node?.nodeEl && typeof node.nodeEl === 'object') map.set(node.nodeEl, node);
+  		if (node?.containerEl && typeof node.containerEl === 'object') map.set(node.containerEl, node);
+  	}
+  	const found = map.get(cardEl);
+  	if (found && canvas.nodes.get(found.id) === found) return found;
+  	return null;
   }
 
   function genId() {
@@ -43544,11 +43795,17 @@ var {
   	).join('');
   }
   function findNodeFromEvent(canvas, e) {
-  	var _a;
-  	const target = e.target;
-  	if (!target) return null;
+  	const target = e?.target;
+  	if (!target || !canvas?.nodes) return null;
+  	if (typeof target.closest === 'function') {
+  		const cardEl = target.closest('.canvas-node');
+  		if (cardEl) {
+  			const match = findNodeByElement(canvas, cardEl);
+  			if (match) return match;
+  		}
+  	}
   	for (const node of canvas.nodes.values()) {
-  		if ((_a = node.nodeEl) == null ? void 0 : _a.contains(target))
+  		if (node.nodeEl?.contains?.(target))
   			return node;
   	}
   	return null;
@@ -43559,6 +43816,8 @@ var {
   		this.graphQueries = /* @__PURE__ */ new WeakMap();
   		this.graphRevision = 0;
   		this.navigationRevealFrames = /* @__PURE__ */ new WeakMap();
+  		this.navigationSelectedNodes = /* @__PURE__ */ new WeakMap();
+  		this.pendingEditTimers = /* @__PURE__ */ new WeakMap();
   	}
   	/**
   	 * Return the canonical topic graph for the current Canvas revision.
@@ -43651,7 +43910,7 @@ var {
   				return node;
   			}
   		}
-  		const id = genId();
+  		let id = genId();
   		while (canvas.nodes.has(id)) id = genId();
   		canvas.importData({
   			nodes: [
@@ -43819,21 +44078,32 @@ var {
   	 * Remove a node and all its connected edges.
   	 */
   	removeNode(canvas, node) {
-  		const nodeId = node?.id;
   		const toRemove = new Set(this.getConnectedEdges(canvas, node));
-  		if (canvas?.edges && nodeId) {
-  			for (const edge of canvas.edges.values()) {
-  				const fromId = edge.from?.node?.id || edge.fromNode;
-  				const toId = edge.to?.node?.id || edge.toNode;
-  				if (fromId === nodeId || toId === nodeId) {
-  					toRemove.add(edge);
-  				}
-  			}
-  		}
   		for (const edge of toRemove) {
   			canvas.removeEdge(edge);
   		}
   		canvas.removeNode(node);
+  		this.invalidateEdgeIndex();
+  	}
+  	/**
+  	 * Remove multiple nodes and their connected edges in one graph pass instead
+  	 * of rebuilding the graph index on every individual removal.
+  	 */
+  	removeNodes(canvas, nodes) {
+  		const list = Array.from(nodes || []).filter(Boolean);
+  		if (list.length === 0) return;
+  		const query = this.getGraphQuery(canvas);
+  		const edgesToRemove = new Set();
+  		for (const node of list) {
+  			for (const edge of query.incomingEdgesOf(node)) edgesToRemove.add(edge);
+  			for (const edge of query.outgoingEdgesOf(node)) edgesToRemove.add(edge);
+  		}
+  		for (const edge of edgesToRemove) {
+  			canvas.removeEdge(edge);
+  		}
+  		for (const node of list) {
+  			canvas.removeNode(node);
+  		}
   		this.invalidateEdgeIndex();
   	}
   	/**
@@ -43879,6 +44149,12 @@ var {
   		return this.getGraphQuery(canvas).descendantsOf(node);
   	}
   	/**
+  	 * Get only the visible descendants of a topic (omitting collapsed subtrees).
+  	 */
+  	getVisibleDescendantNodes(canvas, node) {
+  		return this.getGraphQuery(canvas).visibleDescendantsOf(node);
+  	}
+  	/**
   	 * Project the canonical topics currently visible outside collapsed subtrees.
   	 */
   	getVisibleForest(canvas) {
@@ -43914,21 +44190,32 @@ var {
   			canvas.zoomToSelection();
   		}
   	}
+  	clearNavigationHighlight(canvas) {
+  		const previous = this.navigationSelectedNodes.get(canvas);
+  		if (previous) {
+  			previous.nodeEl?.removeClass?.('tomindmap-navigation-selected');
+  			this.navigationSelectedNodes.delete(canvas);
+  		}
+  	}
+  	cancelPendingEdit(canvas) {
+  		const timer = this.pendingEditTimers.get(canvas);
+  		if (timer !== undefined) {
+  			clearTimeout(timer);
+  			this.pendingEditTimers.delete(canvas);
+  		}
+  	}
   	/**
   	 * Select a node and keep the camera still while it remains comfortably
   	 * visible. If navigation leaves the viewport, reveal it with the same
   	 * contextual padding used for newly created topics.
   	 */
   	selectForNavigation(canvas, node, zoomPadding = 0) {
-  		for (const candidate of canvas.nodes.values()) {
-  			var _a;
-  			(_a = candidate.nodeEl) == null
-  				? void 0
-  				: _a.removeClass('tomindmap-navigation-selected');
-  		}
+  		this.cancelPendingEdit(canvas);
+  		this.clearNavigationHighlight(canvas);
   		canvas.selectOnly(node);
   		if (node.nodeEl) {
   			node.nodeEl.addClass('tomindmap-navigation-selected');
+  			this.navigationSelectedNodes.set(canvas, node);
   		}
   		canvas.requestFrame();
   		if (canvas.wrapperEl && typeof canvas.wrapperEl.focus === 'function') {
@@ -43989,18 +44276,28 @@ var {
   		this.navigationRevealFrames.set(canvas, frame);
   	}
   	selectAndEdit(canvas, node, zoomPadding = 0) {
-  		for (const candidate of canvas.nodes.values()) {
-  			var _a;
-  			(_a = candidate.nodeEl) == null
-  				? void 0
-  				: _a.removeClass('tomindmap-navigation-selected');
-  		}
+  		this.cancelPendingEdit(canvas);
+  		this.clearNavigationHighlight(canvas);
   		this.selectAndZoom(canvas, node, zoomPadding);
-  		setTimeout(() => {
-  			if (node.nodeEl)
-  				node.nodeEl.removeClass('tomindmap-navigation-selected');
+  		if (node?.nodeEl)
+  			node.nodeEl.removeClass?.('tomindmap-navigation-selected');
+  		if (typeof node?.startEditing === 'function' && !node.isEditing) {
   			node.startEditing();
-  		}, 50);
+  		}
+  		// If Obsidian has not yet mounted the card's editing surface synchronously,
+  		// retry once on the next tick — never calling startEditing() a second time
+  		// once editing has already begun.
+  		if (typeof node?.startEditing === 'function' && !node.isEditing) {
+  			const timer = setTimeout(() => {
+  				this.pendingEditTimers.delete(canvas);
+  				if (canvas.nodes && canvas.nodes.get(node.id) !== node) return;
+  				if (canvas.selection && !canvas.selection.has(node)) return;
+  				if (node.isEditing) return;
+  				node.nodeEl?.removeClass?.('tomindmap-navigation-selected');
+  				node.startEditing();
+  			}, 16);
+  			this.pendingEditTimers.set(canvas, timer);
+  		}
   	}
   	startEditing(canvas, node) {
   		if (typeof node?.startEditing === 'function') {
@@ -44011,7 +44308,7 @@ var {
   	}
   };
 
-  module.exports = { CanvasAPI, findNodeFromEvent, genId };
+  module.exports = { CanvasAPI, findNodeFromEvent, findNodeByElement, genId };
   return module.exports;
 })();
 // </tomindmap:module canvas-api>
@@ -44755,11 +45052,13 @@ var {
       ? options.testOnlyRandom
       : null;
     const secret = randomHex(32, testOnlyRandom);
+    const secretCheck = opaqueDigest(`tomindmap-secret\\u0000${secret}`);
     return {
       schema: OWNERSHIP_SCHEMA,
       version: OWNERSHIP_VERSION,
       secret,
-      secretCheck: opaqueDigest(`tomindmap-secret\\u0000${secret}`),
+      secretCheck,
+      _secretValid: validSecret(secret, secretCheck),
       createdAt: timestamp(options.now),
       updatedAt: timestamp(options.now),
       stale: false,
@@ -44806,6 +45105,7 @@ var {
       version: OWNERSHIP_VERSION,
       secret: data.secret,
       secretCheck: data.secretCheck,
+      _secretValid: true,
       createdAt: data.createdAt,
       updatedAt: data.updatedAt,
       stale: false,
@@ -44830,26 +45130,50 @@ var {
     return link;
   }
 
+  const PARSED_STATE_MARKER = Symbol("parsedOwnershipState");
+
+  function canvasRecordIndex(state) {
+    if (!state._byCanvas) {
+      const byCanvas = new Map();
+      for (const record of state.records) {
+        let list = byCanvas.get(record.canvasPath);
+        if (!list) {
+          list = [];
+          byCanvas.set(record.canvasPath, list);
+        }
+        list.push(record);
+      }
+      state._byCanvas = byCanvas;
+    }
+    return state._byCanvas;
+  }
+
   function ownershipLookup(state, binding, proof) {
     if (!state) return reject(LINK_REASON.MISSING_REGISTRY);
     if (state.stale) return reject(LINK_REASON.STALE_REGISTRY);
-    const records = state.records;
-    if (records.length === 0) return reject(LINK_REASON.RECORD_MISSING);
-    const canvasRecords = records.filter((record) => record.canvasPath === binding.canvasPath);
-    if (canvasRecords.length === 0) return reject(LINK_REASON.WRONG_CANVAS);
-    const kindRecords = canvasRecords.filter((record) => record.kind === binding.kind);
-    if (kindRecords.length === 0) return reject(LINK_REASON.WRONG_KIND);
-    const targetRecords = kindRecords.filter((record) => record.targetPath === binding.targetPath);
-    if (targetRecords.length === 0) return reject(LINK_REASON.WRONG_TARGET);
-    const syncRecords = targetRecords.filter((record) => record.syncId === binding.syncId);
-    if (syncRecords.length === 0) return reject(LINK_REASON.RECORD_MISSING);
-    const cardRecords = binding.kind === OWNERSHIP_KIND.PARENT
-      ? syncRecords.filter((record) => sameNode(record, binding))
-      : syncRecords;
-    if (cardRecords.length === 0) return reject(LINK_REASON.WRONG_CARD);
-    const record = cardRecords.find((candidate) => candidate.proof === proof);
-    if (!record) return reject(LINK_REASON.RECORD_INVALID);
-    return { ok: true, record };
+    if (state.records.length === 0) return reject(LINK_REASON.RECORD_MISSING);
+    const canvasRecords = canvasRecordIndex(state).get(binding.canvasPath);
+    if (!canvasRecords || canvasRecords.length === 0) return reject(LINK_REASON.WRONG_CANVAS);
+    let sawKind = false;
+    let sawTarget = false;
+    let sawSync = false;
+    let sawCard = false;
+    for (const record of canvasRecords) {
+      if (record.kind !== binding.kind) continue;
+      sawKind = true;
+      if (record.targetPath !== binding.targetPath) continue;
+      sawTarget = true;
+      if (record.syncId !== binding.syncId) continue;
+      sawSync = true;
+      if (binding.kind === OWNERSHIP_KIND.PARENT && !sameNode(record, binding)) continue;
+      sawCard = true;
+      if (record.proof === proof) return { ok: true, record };
+    }
+    if (!sawKind) return reject(LINK_REASON.WRONG_KIND);
+    if (!sawTarget) return reject(LINK_REASON.WRONG_TARGET);
+    if (!sawSync) return reject(LINK_REASON.RECORD_MISSING);
+    if (!sawCard) return reject(LINK_REASON.WRONG_CARD);
+    return reject(LINK_REASON.RECORD_INVALID);
   }
 
   function ownershipConflicts(state, binding) {
@@ -44879,9 +45203,11 @@ var {
    */
   class MarkdownSyncOwnership {
     constructor(data = null, options = {}) {
-      const state = data === null || data === undefined
-        ? createOwnershipState(options)
-        : parseOwnershipState(data);
+      const state = options && options[PARSED_STATE_MARKER]
+        ? data
+        : (data === null || data === undefined
+          ? createOwnershipState(options)
+          : parseOwnershipState(data));
       OWNERSHIP_STATES.set(this, state);
     }
 
@@ -44890,8 +45216,9 @@ var {
     }
 
     static fromJSON(data) {
-      if (parseOwnershipState(data) === null) return null;
-      return new MarkdownSyncOwnership(data);
+      const parsed = parseOwnershipState(data);
+      if (parsed === null) return null;
+      return new MarkdownSyncOwnership(parsed, { [PARSED_STATE_MARKER]: true });
     }
 
     static deserialize(data) {
@@ -44904,7 +45231,7 @@ var {
 
     isValid() {
       const state = OWNERSHIP_STATES.get(this);
-      return state !== null && parseOwnershipState(this.toJSON()) !== null;
+      return Boolean(state && !state.stale && state._secretValid && state.records.length <= MAX_RECORDS);
     }
 
     isStale(now = Date.now(), maxAgeMs = null) {
@@ -44946,7 +45273,9 @@ var {
     }
 
     recordsForCanvas(canvasPath) {
-      return this.records.filter((record) => record.canvasPath === canvasPath);
+      const state = OWNERSHIP_STATES.get(this);
+      if (!state) return [];
+      return (canvasRecordIndex(state).get(canvasPath) || []).map(cloneRecord);
     }
 
     find(binding, proof = null) {
@@ -45004,6 +45333,7 @@ var {
         !conflicts.some((conflict) => sameRecord(candidate, conflict))
       );
       state.records.push(normalized);
+      state._byCanvas = null;
       state.updatedAt = timestamp(state.now);
       return { ok: true, record: cloneRecord(normalized), replaces: removed };
     }
@@ -45016,7 +45346,10 @@ var {
         return reject(LINK_REASON.UNCANONICAL_PATH);
       const removed = state.records.filter((record) => record.canvasPath === canvasPath).map(cloneRecord);
       state.records = state.records.filter((record) => record.canvasPath !== canvasPath);
-      if (removed.length > 0) state.updatedAt = timestamp(state.now);
+      if (removed.length > 0) {
+        state._byCanvas = null;
+        state.updatedAt = timestamp(state.now);
+      }
       return { ok: true, records: removed };
     }
 
@@ -45046,6 +45379,7 @@ var {
         return next;
       });
       state.records = state.records.filter((record) => record.canvasPath !== oldPath).concat(moved);
+      state._byCanvas = null;
       state.updatedAt = timestamp(state.now);
       return {
         ok: true,
@@ -45301,7 +45635,8 @@ var {
     }
     return Promise.resolve(raw).then(
       (text) =>
-        typeof text === "string" && new TextEncoder().encode(text).byteLength <= MAX_LINK_TARGET_BYTES
+        typeof text === "string" &&
+        (text.length * 3 <= MAX_LINK_TARGET_BYTES || new TextEncoder().encode(text).byteLength <= MAX_LINK_TARGET_BYTES)
           ? text
           : null,
       () => null
@@ -46125,23 +46460,49 @@ var {
   function isGroupRecord(record) {
     if (!record || typeof record !== "object")
       return false;
-    const data = getCanvasNodeData(record);
-    return (record.type ?? data.type) === "group" || record.label !== undefined;
+    if (record.type === "group" || record.label !== undefined || record.unknownData?.type === "group")
+      return true;
+    if (
+      record.type !== undefined ||
+      record.unknownData?.type !== undefined ||
+      typeof record.text === "string" ||
+      record.file !== undefined ||
+      record.url !== undefined
+    )
+      return false;
+    if (typeof record.getData === "function") {
+      try {
+        const data = record.getData();
+        return Boolean(data && typeof data === "object" && (data.type === "group" || data.label !== undefined));
+      } catch (_) {
+        return false;
+      }
+    }
+    return false;
   }
 
   function getGroupIds(canvas) {
     const ids = new Set();
-    let data = null;
-    try {
-      data = typeof canvas?.getData === "function" ? canvas.getData() : null;
-    } catch (_) {
-      data = null;
-    }
-    if (data && typeof data === "object" && Array.isArray(data.nodes)) {
-      for (const record of data.nodes) {
+    const rawNodes = Array.isArray(canvas?.data?.nodes) ? canvas.data.nodes : null;
+    if (rawNodes) {
+      for (const record of rawNodes) {
         const id = validCanvasNodeId(record?.id);
         if (id && isGroupRecord(record))
           ids.add(id);
+      }
+    } else {
+      let data = null;
+      try {
+        data = typeof canvas?.getData === "function" ? canvas.getData() : null;
+      } catch (_) {
+        data = null;
+      }
+      if (data && typeof data === "object" && Array.isArray(data.nodes)) {
+        for (const record of data.nodes) {
+          const id = validCanvasNodeId(record?.id);
+          if (id && isGroupRecord(record))
+            ids.add(id);
+        }
       }
     }
     if (typeof canvas?.nodes?.values === "function") {
@@ -46182,49 +46543,76 @@ var {
    */
   function isCollapsedCanvasNodeHidden(node) {
     const element = node?.nodeEl;
-    const shell =
-      element?.closest?.(".canvas-node") ||
-      node?.containerEl?.closest?.(".canvas-node") ||
-      node?.containerEl;
-    return [element, shell].some(
-      (candidate) =>
-        candidate?.hasClass?.("tomindmap-collapsed-hidden") ||
-        candidate?.classList?.contains?.("tomindmap-collapsed-hidden")
-    );
-  }
-
-  function canvasDataRecord(value) {
-    return value && typeof value === "object" && !Array.isArray(value) ? value : null;
-  }
-
-  function getCanvasNodeData(node) {
-    let data = null;
-    try {
-      data = typeof node?.getData === "function" ? node.getData() : null;
-    } catch (_) {
-      data = null;
+    if (element) {
+      if (element.hasClass?.("tomindmap-collapsed-hidden") || element.classList?.contains?.("tomindmap-collapsed-hidden"))
+        return true;
+      const shell = element.closest?.(".canvas-node");
+      if (shell && shell !== element && (shell.hasClass?.("tomindmap-collapsed-hidden") || shell.classList?.contains?.("tomindmap-collapsed-hidden")))
+        return true;
+      return false;
     }
-    const record = canvasDataRecord(data) || {};
-    let unknown = {};
-    try {
-      unknown = canvasDataRecord(node?.unknownData) || {};
-    } catch (_) {
-      unknown = {};
-    }
-    const collapsed = unknown.collapsed !== undefined
-      ? unknown.collapsed
-      : (record.collapsed !== undefined ? record.collapsed : node?.collapsed);
-    return { ...unknown, ...record, collapsed };
+    const container = node?.containerEl;
+    if (!container) return false;
+    if (container.hasClass?.("tomindmap-collapsed-hidden") || container.classList?.contains?.("tomindmap-collapsed-hidden"))
+      return true;
+    const shell = container.closest?.(".canvas-node");
+    return Boolean(shell && shell !== container && (shell.hasClass?.("tomindmap-collapsed-hidden") || shell.classList?.contains?.("tomindmap-collapsed-hidden")));
   }
 
-  function isPersistedCollapsedNode(node) {
-    const data = getCanvasNodeData(node);
-    return data.collapsed === true || node?.collapsed === true || node?.unknownData?.collapsed === true;
+  function buildRawCollapsedMap(canvas) {
+    const rawNodes = Array.isArray(canvas?.data?.nodes) ? canvas.data.nodes : null;
+    if (!rawNodes || rawNodes.length === 0) return null;
+    let map = null;
+    for (const raw of rawNodes) {
+      if (!raw || typeof raw.id !== "string") continue;
+      const val = raw.unknownData?.collapsed !== undefined ? raw.unknownData.collapsed : raw.collapsed;
+      if (typeof val === "boolean") {
+        if (!map) map = new Map();
+        map.set(raw.id, val);
+      }
+    }
+    return map;
+  }
+
+  function isPersistedCollapsedNode(node, rawCollapsedMap = null) {
+    if (!node) return false;
+    const unknown = node.unknownData;
+    if (unknown && typeof unknown === "object") {
+      if (unknown.collapsed !== undefined)
+        return unknown.collapsed === true;
+      if (node.collapsed !== undefined)
+        return node.collapsed === true;
+      if (rawCollapsedMap && rawCollapsedMap.has(node.id))
+        return rawCollapsedMap.get(node.id) === true;
+      return false;
+    }
+    if (node.collapsed !== undefined)
+      return node.collapsed === true;
+    if (rawCollapsedMap && rawCollapsedMap.has(node.id))
+      return rawCollapsedMap.get(node.id) === true;
+    if (typeof node.getData === "function") {
+      try {
+        const data = node.getData();
+        if (data && typeof data === "object" && data.collapsed !== undefined)
+          return data.collapsed === true;
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  function compareNodeOrder(left, right) {
+    const dy = (Number(left.canvasNode.y) || 0) - (Number(right.canvasNode.y) || 0);
+    if (dy !== 0) return dy;
+    const dx = (Number(left.canvasNode.x) || 0) - (Number(right.canvasNode.x) || 0);
+    if (dx !== 0) return dx;
+    const aId = String(left.canvasNode.id);
+    const bId = String(right.canvasNode.id);
+    return aId < bId ? -1 : (aId > bId ? 1 : 0);
   }
 
   function buildForest(canvas, options = {}) {
     const includeHidden = options.includeHidden !== false;
-    const groupIds = getGroupIds(canvas);
+    const groupIds = options.groupIds || getGroupIds(canvas);
     const nodeMap = new Map();
     for (const canvasNode of canvas?.nodes?.values?.() || []) {
       const id = validCanvasNodeId(canvasNode?.id);
@@ -46240,13 +46628,18 @@ var {
         direction: null
       });
     }
+    if (nodeMap.size === 0)
+      return [];
 
-    const componentParents = new Map(Array.from(nodeMap.keys(), (id) => [id, id]));
+    const componentParents = new Map();
     const findComponent = (id) => {
       let root = id;
-      while (componentParents.get(root) !== root)
-        root = componentParents.get(root);
-      while (componentParents.get(id) !== id) {
+      let next = componentParents.get(root);
+      while (next !== undefined && next !== root) {
+        root = next;
+        next = componentParents.get(root);
+      }
+      while (id !== root) {
         const parent = componentParents.get(id);
         componentParents.set(id, root);
         id = parent;
@@ -46262,8 +46655,8 @@ var {
       return true;
     };
 
-    const edgeList = typeof canvas?.edges?.values === "function"
-      ? Array.from(canvas.edges.values())
+    const edgeSource = typeof canvas?.edges?.values === "function"
+      ? canvas.edges.values()
       : Array.isArray(canvas?.edges)
         ? canvas.edges
         : Array.isArray(canvas?.data?.edges)
@@ -46271,7 +46664,7 @@ var {
           : Array.isArray(canvas?.getData?.()?.edges)
             ? canvas.getData().edges
             : [];
-    for (const edge of edgeList) {
+    for (const edge of edgeSource) {
       if (!edge || edge.__mindMapPreview)
         continue;
       const fromId = validCanvasNodeId(typeof edge.from === "string" ? edge.from : (edge.from?.node?.id || edge.from?.id || edge.fromNode));
@@ -46287,77 +46680,82 @@ var {
       }
       if (child.parent)
         continue;
-      if (!joinComponents(parent.canvasNode.id, child.canvasNode.id))
+      if (!joinComponents(parent.id, child.id))
         continue;
       child.parent = parent;
       parent.children.push(child);
     }
 
-    for (const treeNode of nodeMap.values()) {
-      treeNode.children.sort((left, right) =>
-        (Number(left.canvasNode.y) || 0) - (Number(right.canvasNode.y) || 0)
-        || (Number(left.canvasNode.x) || 0) - (Number(right.canvasNode.x) || 0)
-        || String(left.canvasNode.id).localeCompare(String(right.canvasNode.id))
-      );
-      treeNode.children.forEach((child, index) => {
-        child.siblingIndex = index;
-      });
+    let roots = [];
+    for (const node of nodeMap.values()) {
+      if (!node.parent) roots.push(node);
     }
 
-    const roots = Array.from(nodeMap.values()).filter((node) => !node.parent);
-    for (const root of roots) {
-      setDepths(root, 0);
-      assignDirections(root);
+    // Prune collapsed subtrees BEFORE sorting, depth/direction propagation, and
+    // root sizing so hidden branches cost O(1) instead of being traversed.
+    if (!includeHidden) {
+      const rawCollapsedMap = buildRawCollapsedMap(canvas);
+      const visibleRoots = [];
+      for (const root of roots) {
+        if (isCollapsedCanvasNodeHidden(root.canvasNode)) continue;
+        visibleRoots.push(root);
+        const stack = [root];
+        while (stack.length > 0) {
+          const node = stack.pop();
+          if (node.children.length === 0) continue;
+          if (isPersistedCollapsedNode(node.canvasNode, rawCollapsedMap)) {
+            for (const child of node.children) child.parent = null;
+            node.children = [];
+            continue;
+          }
+          let filtered = null;
+          for (let i = 0; i < node.children.length; i++) {
+            const child = node.children[i];
+            if (isCollapsedCanvasNodeHidden(child.canvasNode)) {
+              if (!filtered) filtered = node.children.slice(0, i);
+              child.parent = null;
+            } else if (filtered) {
+              filtered.push(child);
+            }
+          }
+          if (filtered) node.children = filtered;
+          for (let i = node.children.length - 1; i >= 0; i--)
+            stack.push(node.children[i]);
+        }
+      }
+      roots = visibleRoots;
     }
+
     const reachableCounts = new Map();
     for (const root of roots) {
       let count = 0;
-      const pending = [root];
-      const visited = new Set();
-      while (pending.length > 0) {
-        const current = pending.pop();
-        if (!current || visited.has(current)) continue;
-        visited.add(current);
+      const rootCenter = (Number(root.canvasNode.x) || 0) + (Number(root.canvasNode.width) || 0) / 2;
+      const stack = [{ node: root, depth: 0, direction: null }];
+      while (stack.length > 0) {
+        const current = stack.pop();
+        const node = current.node;
+        node.depth = current.depth;
+        node.direction = current.direction;
         count += 1;
-        for (let index = current.children.length - 1; index >= 0; index--)
-          pending.push(current.children[index]);
+        const children = node.children;
+        if (children.length > 1) children.sort(compareNodeOrder);
+        for (let i = children.length - 1; i >= 0; i--) {
+          const child = children[i];
+          child.siblingIndex = i;
+          let childDir = current.direction;
+          if (current.depth === 0) {
+            const childCenter = (Number(child.canvasNode.x) || 0) + (Number(child.canvasNode.width) || 0) / 2;
+            childDir = childCenter >= rootCenter ? "right" : "left";
+          }
+          stack.push({ node: child, depth: current.depth + 1, direction: childDir });
+        }
       }
       reachableCounts.set(root, count);
     }
-    roots.sort((left, right) =>
-      reachableCounts.get(right) - reachableCounts.get(left)
-      || (Number(left.canvasNode.y) || 0) - (Number(right.canvasNode.y) || 0)
-      || (Number(left.canvasNode.x) || 0) - (Number(right.canvasNode.x) || 0)
-      || String(left.canvasNode.id).localeCompare(String(right.canvasNode.id))
-    );
-    if (!includeHidden) {
-      const hiddenIds = new Set();
-      const pending = [...roots]
-        .reverse()
-        .map((node) => ({ node, hidden: false }));
-      while (pending.length > 0) {
-        const current = pending.pop();
-        if (!current?.node) continue;
-        const node = current.node;
-        if (current.hidden || isCollapsedCanvasNodeHidden(node.canvasNode)) {
-          hiddenIds.add(node.id);
-          for (let index = node.children.length - 1; index >= 0; index--)
-            pending.push({ node: node.children[index], hidden: true });
-          continue;
-        }
-        const childHidden = isPersistedCollapsedNode(node.canvasNode);
-        for (let index = node.children.length - 1; index >= 0; index--)
-          pending.push({ node: node.children[index], hidden: childHidden });
-      }
-      for (const id of hiddenIds) {
-        const hiddenNode = nodeMap.get(id);
-        const parent = hiddenNode?.parent;
-        if (!parent) continue;
-        const index = parent.children.indexOf(hiddenNode);
-        if (index >= 0) parent.children.splice(index, 1);
-        hiddenNode.parent = null;
-      }
-      return roots.filter((root) => !hiddenIds.has(root.id));
+    if (roots.length > 1) {
+      roots.sort((left, right) =>
+        reachableCounts.get(right) - reachableCounts.get(left) || compareNodeOrder(left, right)
+      );
     }
     return roots;
   }
@@ -46555,10 +46953,12 @@ var {
      * Returns the new node so the caller can start editing it.
      */
     addChild(canvas, parentNode) {
-      const forest = buildForest(canvas);
-      const parentTreeNode = findTreeForNode(forest, parentNode.id);
+      const query = this.canvasApi.getGraphQuery?.(canvas);
+      const parentTreeNode = query ? query.treeNodeOf(parentNode) : findTreeForNode(buildForest(canvas), parentNode.id);
       const isRoot = parentTreeNode && !parentTreeNode.parent;
-      const existingChildren = this.canvasApi.getChildNodes(canvas, parentNode);
+      const existingChildren = parentTreeNode
+        ? parentTreeNode.children.map((child) => child.canvasNode)
+        : this.canvasApi.getChildNodes(canvas, parentNode);
       let direction;
       if (isRoot && parentTreeNode) {
         direction = existingChildren.length === 0 ? "right" : "left";
@@ -46638,8 +47038,8 @@ var {
       const isParentRoot = !this.canvasApi.getParentNode(canvas, parent);
       let direction = currentDirection;
       if (isParentRoot) {
-        const forest = buildForest(canvas);
-        const parentTree = findTreeForNode(forest, parent.id);
+        const query = this.canvasApi.getGraphQuery?.(canvas);
+        const parentTree = query ? query.treeNodeOf(parent) : findTreeForNode(buildForest(canvas), parent.id);
         if (parentTree) {
           const counts = countChildrenPerSide(parentTree);
           direction = counts.left < counts.right ? "left" : "right";
@@ -46834,13 +47234,27 @@ var {
      * existing topic. Search stays on the intended branch column.
      */
     findAvailablePosition(canvas, x, y, width, height, preference = "down") {
-      const groupIds = getGroupIds(canvas);
-      const existing = Array.from(canvas.nodes.values()).filter((node) => !groupIds.has(node.id));
+      const groupIds = this.canvasApi?.getGraphQuery?.(canvas)?.groupIds || getGroupIds(canvas);
       const padding = Math.max(8, this.config.verticalGap / 2);
       const step = height + this.config.verticalGap;
-      const isFree = (candidateY) => existing.every((node) => {
-        return x + width + padding <= node.x || x >= node.x + node.width + padding || candidateY + height + padding <= node.y || candidateY >= node.y + node.height + padding;
-      });
+      // Only cards overlapping this column horizontally and currently visible can collide.
+      const columnNodes = [];
+      for (const node of canvas.nodes.values()) {
+        if (groupIds.has(node.id)) continue;
+        if (node.nodeEl?.hasClass?.("tomindmap-collapsed-hidden") || node.nodeEl?.classList?.contains?.("tomindmap-collapsed-hidden"))
+          continue;
+        if (x + width + padding <= node.x || x >= node.x + node.width + padding)
+          continue;
+        columnNodes.push(node);
+      }
+      const isFree = (candidateY) => {
+        for (let i = 0; i < columnNodes.length; i++) {
+          const node = columnNodes[i];
+          if (!(candidateY + height + padding <= node.y || candidateY >= node.y + node.height + padding))
+            return false;
+        }
+        return true;
+      };
       if (isFree(y))
         return { x, y };
       for (let index = 1; index <= 200; index++) {
@@ -46860,10 +47274,17 @@ var {
     deleteSubtree(canvas, currentNode) {
       const parent = this.canvasApi.getParentNode(canvas, currentNode);
       const descendants = this.canvasApi.getDescendantNodes(canvas, currentNode);
-      for (let i = descendants.length - 1; i >= 0; i--) {
-        this.canvasApi.removeNode(canvas, descendants[i]);
+      if (typeof this.canvasApi.removeNodes === "function") {
+        const batch = [];
+        for (let i = descendants.length - 1; i >= 0; i--) batch.push(descendants[i]);
+        batch.push(currentNode);
+        this.canvasApi.removeNodes(canvas, batch);
+      } else {
+        for (let i = descendants.length - 1; i >= 0; i--) {
+          this.canvasApi.removeNode(canvas, descendants[i]);
+        }
+        this.canvasApi.removeNode(canvas, currentNode);
       }
-      this.canvasApi.removeNode(canvas, currentNode);
       canvas.requestSave();
       return parent;
     }
@@ -47008,22 +47429,59 @@ var {
       return { fromSide: "left", toSide: "right" };
     }
   }
-  function updateAllEdgeSides(canvas, persist = true) {
+  function isHiddenElement(element) {
+    if (!element) return false;
+    if (element.hasClass?.("tomindmap-collapsed-hidden") || element.classList?.contains?.("tomindmap-collapsed-hidden"))
+      return true;
+    return element.style?.display === "none";
+  }
+  function isHiddenNode(node) {
+    if (!node) return false;
+    if (isHiddenElement(node.nodeEl) || isHiddenElement(node.containerEl)) return true;
+    const shell = node.nodeEl?.closest?.(".canvas-node");
+    return Boolean(shell && shell !== node.nodeEl && isHiddenElement(shell));
+  }
+  function isHiddenEdge(edge) {
+    if (!edge) return false;
+    return isHiddenElement(edge.lineGroupEl) || isHiddenElement(edge.el) || isHiddenElement(edge.edgeEl);
+  }
+  function buildEdgeIndex(canvas) {
+    const byFrom = new Map();
+    for (const edge of canvas?.edges?.values?.() || []) {
+      if (!edge || edge.__mindMapPreview) continue;
+      const fromId = edge.from?.node?.id;
+      const toId = edge.to?.node?.id;
+      if (!fromId || !toId) continue;
+      let map = byFrom.get(fromId);
+      if (!map) {
+        map = new Map();
+        byFrom.set(fromId, map);
+      }
+      if (!map.has(toId)) map.set(toId, edge);
+    }
+    return byFrom;
+  }
+  function updateAllEdgeSides(canvas, persist = true, options = {}) {
+    const forceRender = options.forceRender === true;
     let changed = false;
     for (const edge of canvas.edges.values()) {
       if (edge.__mindMapPreview)
+        continue;
+      if (isHiddenEdge(edge))
         continue;
       const fromNode = edge?.from?.node;
       const toNode = edge?.to?.node;
       if (!fromNode || !toNode)
         continue;
       const { fromSide, toSide } = computeEdgeSides(fromNode, toNode);
-      if (edge.from.side !== fromSide || edge.to.side !== toSide) {
+      const sideChanged = edge.from.side !== fromSide || edge.to.side !== toSide;
+      if (sideChanged) {
         edge.from.side = fromSide;
         edge.to.side = toSide;
         changed = true;
       }
-      edge.render?.();
+      if (sideChanged || forceRender)
+        edge.render?.();
     }
     if (changed) {
       canvas.requestFrame();
@@ -47060,6 +47518,154 @@ var {
     };
   }
 
+  /**
+   * 1D piecewise-constant skyline over X for exact O(S) collision packing.
+   *
+   * A skyline is `{ segs: [{ x0, x1, y }, ...], dy }` where `segs` are strictly
+   * ordered, non-overlapping X intervals and `dy` is a lazy vertical offset so
+   * shifting an entire subtree's skyline is O(1).
+   *
+   * `mode === "max"` tracks the bottom envelope (maximum Y per X interval).
+   * `mode === "min"` tracks the top envelope (minimum Y per X interval).
+   */
+  function mergeTwoSkylines(a, b, mode) {
+    const aSegs = a.segs;
+    const bSegs = b.segs;
+    const aDy = a.dy;
+    const bDy = b.dy;
+    if (aSegs.length === 0) return { segs: bSegs.slice(), dy: bDy };
+    if (bSegs.length === 0) return { segs: aSegs.slice(), dy: aDy };
+    const isMax = mode === "max";
+    const next = [];
+    const pushSeg = (x0, x1, y) => {
+      if (!(x0 < x1)) return;
+      const prev = next.length > 0 ? next[next.length - 1] : null;
+      if (prev && prev.x1 === x0 && prev.y === y) {
+        prev.x1 = x1;
+      } else {
+        next.push({ x0, x1, y });
+      }
+    };
+    let i = 0;
+    let j = 0;
+    let x = Math.min(aSegs[0].x0, bSegs[0].x0);
+    while (i < aSegs.length || j < bSegs.length) {
+      while (i < aSegs.length && aSegs[i].x1 <= x) i++;
+      while (j < bSegs.length && bSegs[j].x1 <= x) j++;
+      const sa = i < aSegs.length ? aSegs[i] : null;
+      const sb = j < bSegs.length ? bSegs[j] : null;
+      if (!sa && !sb) break;
+      const inA = sa !== null && sa.x0 <= x;
+      const inB = sb !== null && sb.x0 <= x;
+      if (!inA && !inB) {
+        x = sa && sb ? Math.min(sa.x0, sb.x0) : (sa ? sa.x0 : sb.x0);
+        continue;
+      }
+      let nextX = Infinity;
+      if (sa) nextX = Math.min(nextX, inA ? sa.x1 : sa.x0);
+      if (sb) nextX = Math.min(nextX, inB ? sb.x1 : sb.x0);
+      let y;
+      if (inA && inB) {
+        const ya = sa.y + aDy;
+        const yb = sb.y + bDy;
+        y = isMax ? (ya >= yb ? ya : yb) : (ya <= yb ? ya : yb);
+      } else if (inA) {
+        y = sa.y + aDy;
+      } else {
+        y = sb.y + bDy;
+      }
+      pushSeg(x, nextX, y);
+      x = nextX;
+    }
+    return { segs: next, dy: 0 };
+  }
+
+  function expandSkylineX(sky, expandX) {
+    if (!expandX || sky.segs.length === 0) return sky;
+    // Expand every segment by +-expandX and resolve overlaps in O(S) using a
+    // monotonic merge (source segments are already sorted by x0).
+    const out = [];
+    const dy = sky.dy;
+    for (let i = 0; i < sky.segs.length; i++) {
+      const seg = sky.segs[i];
+      const x0 = seg.x0 - expandX;
+      const x1 = seg.x1 + expandX;
+      const y = seg.y + dy;
+      if (out.length === 0 || out[out.length - 1].x1 <= x0) {
+        out.push({ x0, x1, y });
+      } else {
+        // Overlap with tail segments — merge via small local splice/merge.
+        let cut = out.length;
+        while (cut > 0 && out[cut - 1].x1 > x0) cut--;
+        const tail = out.splice(cut);
+        const merged = mergeTwoSkylines({ segs: tail, dy: 0 }, { segs: [{ x0, x1, y }], dy: 0 }, "max");
+        for (let m = 0; m < merged.segs.length; m++) out.push(merged.segs[m]);
+      }
+    }
+    return { segs: out, dy: 0 };
+  }
+
+  function insertSingleSegment(sky, x0, x1, y, mode) {
+    const segs = sky.segs;
+    const relY = y - sky.dy;
+    if (segs.length === 0) {
+      segs.push({ x0, x1, y: relY });
+      return sky;
+    }
+    // Fast O(1) append/prepend when strictly outside existing X range (true for
+    // single-child chains in either left or right branch direction).
+    if (x0 >= segs[segs.length - 1].x1) {
+      const last = segs[segs.length - 1];
+      if (last.x1 === x0 && last.y === relY) last.x1 = x1;
+      else segs.push({ x0, x1, y: relY });
+      return sky;
+    }
+    if (x1 <= segs[0].x0) {
+      // Store in sorted order; for left-growing chains keep a reverse-friendly merge
+      // only when overlapping, or unshift only when tiny; for deep left chains,
+      // use mergeTwoSkylines only if overlapping.
+      if (segs.length <= 32) {
+        const first = segs[0];
+        if (first.x0 === x1 && first.y === relY) first.x0 = x0;
+        else segs.unshift({ x0, x1, y: relY });
+        return sky;
+      }
+    }
+    return mergeTwoSkylines(sky, { segs: [{ x0, x1, y }], dy: 0 }, mode);
+  }
+
+  /**
+   * Compute the minimum vertical shift >= 0 so that `topSkyline` clears
+   * `bottomSkyline` (already expanded horizontally by xClearance) with at
+   * least `gap` vertical gutter. Runs in O(|bottomSkyline| + |topSkyline|).
+   */
+  function computeSkylineShift(bottomSkyline, topSkyline, dx, gap) {
+    const bSegs = bottomSkyline.segs;
+    const tSegs = topSkyline.segs;
+    const bDy = bottomSkyline.dy;
+    const tDy = topSkyline.dy;
+    let shift = 0;
+    let i = 0;
+    let j = 0;
+    while (i < bSegs.length && j < tSegs.length) {
+      const b = bSegs[i];
+      const t = tSegs[j];
+      const t0 = t.x0 + dx;
+      const t1 = t.x1 + dx;
+      if (b.x1 <= t0) {
+        i++;
+      } else if (t1 <= b.x0) {
+        j++;
+      } else {
+        const needed = (b.y + bDy) + gap - (t.y + tDy);
+        if (needed > shift) shift = needed;
+        if (b.x1 < t1) i++;
+        else j++;
+      }
+    }
+    return shift;
+  }
+
   // src/mindmap/layout-engine.ts
   var DEFAULT_CONFIG = {
     horizontalGap: 80,
@@ -47071,6 +47677,7 @@ var {
   var LayoutEngine = class {
     constructor(config) {
       this.config = { ...DEFAULT_CONFIG, ...config };
+      this._animationTimers = new WeakMap();
     }
     /**
      * Recalculate and apply layout to all trees in the canvas.
@@ -47078,7 +47685,7 @@ var {
      * laid out independently, centered around their own root.
      */
     updateEdgeSides(canvas, options = {}) {
-      updateAllEdgeSides(canvas, options.persist !== false);
+      updateAllEdgeSides(canvas, options.persist !== false, options);
     }
     withHeightCache(callback) {
       const previous = this._heightCache;
@@ -47095,9 +47702,11 @@ var {
     }
 
     layoutWithHeightCache(canvas, options = {}) {
-      const forest = buildForest(canvas, { includeHidden: false });
+      const groupIds = options.groupIds || getGroupIds(canvas);
+      const forest = options.forest || buildForest(canvas, { includeHidden: false, groupIds });
       if (forest.length === 0)
         return;
+      const edgeIndex = buildEdgeIndex(canvas);
       const nestedDirections = new Map();
       for (const root of forest) {
         const stack = [];
@@ -47114,13 +47723,17 @@ var {
             stack.push(node.children[index]);
         }
       }
+      const isNestedMap = Boolean(
+        canvas?.data?.mindmapParent ?? (typeof canvas?.getData === "function" && !canvas.data ? canvas.getData()?.mindmapParent : false)
+      );
       const positions = /* @__PURE__ */ new Map();
+      const visibleIds = new Set();
       for (const root of forest) {
         const rootX = root.canvasNode.x;
         const rootY = root.canvasNode.y;
         positions.set(root.canvasNode.id, { x: rootX, y: rootY });
+        visibleIds.add(root.canvasNode.id);
         const preserveSides = Boolean(options.preserveRootSides);
-        const isNestedMap = Boolean(canvas?.getData?.()?.mindmapParent);
         const balanceOptions = { ...options, isNestedMap, nestedDirections };
         const { rightChildren, leftChildren } = this.balanceRootChildren(
           root,
@@ -47139,21 +47752,22 @@ var {
         this.layoutGroup(root, rightChildren, "right", rootX, rootY, positions, layoutOptions);
         this.layoutGroup(root, leftChildren, "left", rootX, rootY, positions, layoutOptions);
         for (const child of rightChildren) {
-          this.enforceSubtreeDirection(canvas, child, "right");
+          this.enforceSubtreeDirection(canvas, child, "right", edgeIndex, false);
         }
         for (const child of leftChildren) {
-          this.enforceSubtreeDirection(canvas, child, "left");
+          this.enforceSubtreeDirection(canvas, child, "left", edgeIndex, false);
         }
       }
+      for (const id of positions.keys()) visibleIds.add(id);
       this.applyPositions(canvas, positions, options);
       if (options.persist !== false && options.displaceFloating !== false)
-        this.displaceFloatingNodes(canvas, options);
+        this.displaceFloatingNodes(canvas, { ...options, groupIds, visibleIds });
       updateAllEdgeSides(canvas, options.persist !== false);
       const override = options.branchDirectionOverride;
       if (override?.nodeId && override.direction) {
         const branch = findTreeForNode(forest, override.nodeId);
         if (branch)
-          this.enforceSubtreeDirection(canvas, branch, override.direction);
+          this.enforceSubtreeDirection(canvas, branch, override.direction, edgeIndex, true);
       }
     }
     /**
@@ -47163,7 +47777,7 @@ var {
      */
     layoutChildren(canvas, parentNodeId, directionOverride = null, options = {}) {
       return this.withHeightCache(() => {
-        const forest = buildForest(canvas, { includeHidden: false });
+        const forest = options.forest || buildForest(canvas, { includeHidden: false });
         if (forest.length === 0)
           return;
         const parentTreeNode = findTreeForNode(forest, parentNodeId);
@@ -47177,6 +47791,7 @@ var {
     layoutTreeNodeChildren(canvas, parentTreeNode, directionOverride = null, options = {}) {
       if (!parentTreeNode || parentTreeNode.children.length === 0)
         return;
+      const edgeIndex = options.edgeIndex || buildEdgeIndex(canvas);
       const positions = /* @__PURE__ */ new Map();
       if (!parentTreeNode.parent || options.treatAsRoot) {
         const rootX = parentTreeNode.canvasNode.x;
@@ -47195,10 +47810,10 @@ var {
           this.layoutGroup(parentTreeNode, rightChildren, "right", rootX, rootY, positions, options);
           this.layoutGroup(parentTreeNode, leftChildren, "left", rootX, rootY, positions, options);
           for (const child of rightChildren) {
-            this.enforceSubtreeDirection(canvas, child, "right");
+            this.enforceSubtreeDirection(canvas, child, "right", edgeIndex, false);
           }
           for (const child of leftChildren) {
-            this.enforceSubtreeDirection(canvas, child, "left");
+            this.enforceSubtreeDirection(canvas, child, "left", edgeIndex, false);
           }
         }
       } else {
@@ -47208,56 +47823,72 @@ var {
         propagateDirection(parentTreeNode, direction);
         this.layoutGroup(parentTreeNode, parentTreeNode.children, direction, px, py, positions);
         if (direction)
-          this.enforceSubtreeDirection(canvas, parentTreeNode, direction);
+          this.enforceSubtreeDirection(canvas, parentTreeNode, direction, edgeIndex, false);
+      }
+      if (options.collectIntoPositions) {
+        for (const [id, pos] of positions) options.collectIntoPositions.set(id, pos);
+        return;
       }
       this.applyPositions(canvas, positions, options);
       updateAllEdgeSides(canvas, options.persist !== false);
       if (directionOverride)
-        this.enforceSubtreeDirection(canvas, parentTreeNode, directionOverride);
+        this.enforceSubtreeDirection(canvas, parentTreeNode, directionOverride, edgeIndex, true);
     }
     /**
      * Attached branches have one non-negotiable orientation: their outgoing
      * edges leave opposite the branch root's incoming arrow. Apply this after
      * geometry-based edge updates so coordinates cannot contradict topology.
      */
-    enforceSubtreeDirection(canvas, root, direction) {
+    enforceSubtreeDirection(canvas, root, direction, edgeIndex = null, renderEdges = true) {
+      const index = edgeIndex || buildEdgeIndex(canvas);
       const fromSide = direction === "left" ? "left" : "right";
       const toSide = fromSide === "left" ? "right" : "left";
       const stack = [root];
       let changed = false;
       while (stack.length > 0) {
         const parent = stack.pop();
-        for (const child of parent.children || []) {
-          for (const edge of canvas.edges.values()) {
-            if (
-              !edge.__mindMapPreview &&
-              edge.from?.node?.id === parent.canvasNode.id &&
-              edge.to?.node?.id === child.canvasNode.id
-            ) {
-              if (edge.from.side !== fromSide || edge.to.side !== toSide) {
-                edge.from.side = fromSide;
-                edge.to.side = toSide;
-                changed = true;
-              }
-              edge.render?.();
-              break;
+        const children = parent.children;
+        if (!children || children.length === 0) continue;
+        const outgoing = index.get(parent.canvasNode.id);
+        for (let i = 0; i < children.length; i++) {
+          const child = children[i];
+          const edge = outgoing?.get(child.canvasNode.id);
+          if (edge) {
+            if (edge.from.side !== fromSide || edge.to.side !== toSide) {
+              edge.from.side = fromSide;
+              edge.to.side = toSide;
+              changed = true;
+              if (renderEdges) edge.render?.();
             }
           }
           stack.push(child);
         }
       }
-      if (changed)
+      if (changed && renderEdges)
         canvas.requestFrame();
     }
     /**
      * Preserve circular branch order (Top Right -> Bottom Right -> Top Left -> Bottom Left)
-     * and refloat root children into balanced sides on any action.
-     * If left is too big, move elements from Top Left to Bottom Right.
-     * If right is too big, move elements from Bottom Right to Top Left.
+     * and balance root sides by visible subtree height.
+     *
+     * Collapsed branches have no visible children in the layout forest, so their
+     * weight is strictly their single card height; expanded branches carry their
+     * full stacked height. When all branches have equal height, the split matches
+     * ceil(n / 2) on the right and floor(n / 2) on the left.
      */
     balanceRootChildren(root, preserveExistingSides = false, branchDirectionOverride = null, options = {}) {
+      const heightCache = this._heightCache || new Map();
+      const gap = this.compactVerticalGap();
       const rootCx = root.canvasNode.x + root.canvasNode.width / 2;
-      const byPosition = (a, b) => a.canvasNode.y - b.canvasNode.y || a.canvasNode.x - b.canvasNode.x || String(a.canvasNode.id).localeCompare(String(b.canvasNode.id));
+      const byPosition = (a, b) => {
+        const dy = a.canvasNode.y - b.canvasNode.y;
+        if (dy !== 0) return dy;
+        const dx = a.canvasNode.x - b.canvasNode.x;
+        if (dx !== 0) return dx;
+        const aId = String(a.canvasNode.id);
+        const bId = String(b.canvasNode.id);
+        return aId < bId ? -1 : (aId > bId ? 1 : 0);
+      };
 
       const pinnedChild = branchDirectionOverride?.nodeId
         ? root.children.find((child) => child.canvasNode.id === branchDirectionOverride.nodeId)
@@ -47278,40 +47909,97 @@ var {
 
       const ordered = [...right, ...left];
       root.children = ordered;
-      if (ordered.length === 0)
+      const n = ordered.length;
+      if (n === 0)
         return { rightChildren: [], leftChildren: [] };
 
-      const targetRightCount = Math.ceil(ordered.length / 2);
-      const targetLeftCount = ordered.length - targetRightCount;
+      const heights = new Float64Array(n);
+      const prefix = new Float64Array(n + 1);
+      for (let i = 0; i < n; i++) {
+        heights[i] = this.measureSubtreeHeight(ordered[i], heightCache);
+        prefix[i + 1] = prefix[i] + heights[i];
+      }
 
-      let rightChildren = ordered.slice(0, targetRightCount);
-      let leftChildren = ordered.slice(targetRightCount);
+      const idealCount = Math.ceil(n / 2);
+      let split = idealCount;
+      if (n >= 2 && !options.spreadEqually) {
+        let bestDiff = Infinity;
+        let bestCountDelta = Infinity;
+        for (let k = 1; k < n; k++) {
+          const rightH = prefix[k] + (k - 1) * gap;
+          const leftH = (prefix[n] - prefix[k]) + (n - k - 1) * gap;
+          const diff = Math.abs(rightH - leftH);
+          const countDelta = Math.abs(k - idealCount);
+          if (
+            diff < bestDiff - 0.5 ||
+            (Math.abs(diff - bestDiff) <= 0.5 &&
+              (countDelta < bestCountDelta || (countDelta === bestCountDelta && k > split)))
+          ) {
+            bestDiff = diff;
+            bestCountDelta = countDelta;
+            split = k;
+          }
+        }
+      }
+
+      let rightChildren = ordered.slice(0, split);
+      let leftChildren = ordered.slice(split);
 
       if (pinnedChild && pinnedDirection) {
+        const heightOf = (list) => {
+          if (list.length === 0) return 0;
+          let sum = (list.length - 1) * gap;
+          for (let i = 0; i < list.length; i++)
+            sum += this.measureSubtreeHeight(list[i], heightCache);
+          return sum;
+        };
         if (pinnedDirection === "left" && !leftChildren.includes(pinnedChild)) {
           rightChildren = rightChildren.filter((c) => c !== pinnedChild);
-          const donorIndex = leftChildren.findIndex((c) => c !== pinnedChild);
-          if (donorIndex >= 0) {
-            const [donor] = leftChildren.splice(donorIndex, 1);
-            rightChildren.push(donor);
-          }
           leftChildren.push(pinnedChild);
           leftChildren.sort(byPosition);
-        } else if (pinnedDirection === "right" && !rightChildren.includes(pinnedChild)) {
-          leftChildren = leftChildren.filter((c) => c !== pinnedChild);
-          let donorIndex = -1;
-          for (let i = rightChildren.length - 1; i >= 0; i--) {
-            if (rightChildren[i] !== pinnedChild) {
-              donorIndex = i;
+          // Refloat from top-left to bottom-right while it improves balance (or right is empty).
+          while (leftChildren.length > 1) {
+            const donorIndex = leftChildren.findIndex((c) => c !== pinnedChild);
+            if (donorIndex < 0) break;
+            const donor = leftChildren[donorIndex];
+            const donorH = this.measureSubtreeHeight(donor, heightCache);
+            const curDiff = Math.abs(heightOf(rightChildren) - heightOf(leftChildren));
+            const nextRightH = rightChildren.length === 0 ? donorH : heightOf(rightChildren) + gap + donorH;
+            const nextLeftH = leftChildren.length <= 1 ? 0 : heightOf(leftChildren) - gap - donorH;
+            const nextDiff = Math.abs(nextRightH - nextLeftH);
+            if (rightChildren.length === 0 || nextDiff < curDiff - 0.5 || (Math.abs(nextDiff - curDiff) <= 0.5 && rightChildren.length < leftChildren.length)) {
+              leftChildren.splice(donorIndex, 1);
+              rightChildren.push(donor);
+            } else {
               break;
             }
           }
-          if (donorIndex >= 0) {
-            const [donor] = rightChildren.splice(donorIndex, 1);
-            leftChildren.unshift(donor);
-          }
+        } else if (pinnedDirection === "right" && !rightChildren.includes(pinnedChild)) {
+          leftChildren = leftChildren.filter((c) => c !== pinnedChild);
           rightChildren.push(pinnedChild);
           rightChildren.sort(byPosition);
+          while (rightChildren.length > 1) {
+            let donorIndex = -1;
+            for (let i = rightChildren.length - 1; i >= 0; i--) {
+              if (rightChildren[i] !== pinnedChild) {
+                donorIndex = i;
+                break;
+              }
+            }
+            if (donorIndex < 0) break;
+            const donor = rightChildren[donorIndex];
+            const donorH = this.measureSubtreeHeight(donor, heightCache);
+            const curDiff = Math.abs(heightOf(rightChildren) - heightOf(leftChildren));
+            const nextRightH = rightChildren.length <= 1 ? 0 : heightOf(rightChildren) - gap - donorH;
+            const nextLeftH = leftChildren.length === 0 ? donorH : heightOf(leftChildren) + gap + donorH;
+            const nextDiff = Math.abs(nextRightH - nextLeftH);
+            if (leftChildren.length === 0 || nextDiff < curDiff - 0.5 || (Math.abs(nextDiff - curDiff) <= 0.5 && leftChildren.length < rightChildren.length)) {
+              rightChildren.splice(donorIndex, 1);
+              leftChildren.unshift(donor);
+            } else {
+              break;
+            }
+          }
         }
       }
 
@@ -47354,7 +48042,7 @@ var {
     }
     /**
      * Layout a group of same-side children, vertically centered around root.
-     * Uses contour-based packing for compact spacing.
+     * Uses skyline-based contour packing for O(N) compact spacing.
      */
     layoutGroup(root, children, direction, rootX, rootY, positions, options = {}) {
       if (children.length === 0)
@@ -47362,6 +48050,8 @@ var {
       const rootH = root.canvasNode.height || this.config.nodeHeight;
       const rootW = root.canvasNode.width || this.config.nodeWidth;
       const rootCenterY = rootY + rootH / 2;
+      const compact = this.compactVerticalGap();
+      const xClearance = Math.max(8, this.config.verticalGap);
       const subtrees = [];
       for (const child of children) {
         const childDirection = options.branchDirectionOverride?.nodeId === child.canvasNode.id
@@ -47380,38 +48070,46 @@ var {
           childDirection,
           tempPositions,
           options,
-          forceChildDirection
+          forceChildDirection,
+          { collectRectangles: false, needSkyline: children.length > 1 }
         );
-        subtrees.push({ positions: tempPositions, contour: layout.contour, rectangles: layout.rectangles });
+        subtrees.push({
+          positions: tempPositions,
+          topSkyline: layout.topSkyline,
+          bottomSkyline: layout.bottomSkyline,
+          minY: layout.minY,
+          maxY: layout.maxY
+        });
       }
-      const foldSign = direction === "left" ? -1 : 1;
-      const { xOffsets, yOffsets, combinedContour } = this.foldPack(
-        subtrees,
-        subtrees.map(() => foldSign),
-        null,
-        { fold: false }
-      );
+      let bottomSkyline = { segs: [], dy: 0 };
+      const yOffsets = new Float64Array(subtrees.length);
       let blockTop = Number.POSITIVE_INFINITY;
       let blockBottom = Number.NEGATIVE_INFINITY;
-      for (const extent of combinedContour.values()) {
-        blockTop = Math.min(blockTop, extent.top);
-        blockBottom = Math.max(blockBottom, extent.bottom);
+      for (let i = 0; i < subtrees.length; i++) {
+        const sub = subtrees[i];
+        const shift = i === 0 ? 0 : computeSkylineShift(bottomSkyline, sub.topSkyline, 0, compact);
+        yOffsets[i] = shift;
+        if (subtrees.length > 1 && i < subtrees.length - 1) {
+          const expanded = expandSkylineX({ segs: sub.bottomSkyline.segs, dy: sub.bottomSkyline.dy + shift }, xClearance);
+          bottomSkyline = i === 0 ? expanded : mergeTwoSkylines(bottomSkyline, expanded, "max");
+        }
+        if (sub.minY + shift < blockTop) blockTop = sub.minY + shift;
+        if (sub.maxY + shift > blockBottom) blockBottom = sub.maxY + shift;
       }
       const globalShift = rootCenterY - (blockTop + blockBottom) / 2;
       for (let i = 0; i < subtrees.length; i++) {
-        const xShift = xOffsets[i];
         const yShift = yOffsets[i] + globalShift;
         for (const [id, pos] of subtrees[i].positions) {
-          positions.set(id, { x: pos.x + xShift, y: pos.y + yShift });
+          positions.set(id, { x: pos.x, y: pos.y + yShift });
         }
       }
     }
     /**
-     * Lay out a node and all its descendants with one iterative postorder pass.
-     * A shared position map keeps the traversal stack-safe without copying every
-     * ancestor's subtree into a new map.
+     * Lay out a node and all its descendants with one iterative postorder skyline
+     * pass and one final O(N) offset-propagation pass — eliminating O(N^2)
+     * all-pairs rectangle checks and repeated subtree shifts.
      */
-    layoutSubtree(node, nodeX, nodeY, depth, direction, positions, options = {}, forcedDirection = false) {
+    layoutSubtree(node, nodeX, nodeY, depth, direction, positions, options = {}, forcedDirection = false, internal = {}) {
       const entries = [];
       const pending = [{
         node,
@@ -47420,8 +48118,7 @@ var {
         forcedDirection,
         originX: nodeX,
         originY: nodeY,
-        parent: null,
-        children: []
+        parent: null
       }];
       while (pending.length > 0) {
         const current = pending.pop();
@@ -47431,16 +48128,18 @@ var {
           node: current.node,
           depth: current.depth,
           direction: current.direction,
-          children: current.children,
-          minX: current.originX,
-          maxX: current.originX + nodeW,
+          children: [],
+          originX: current.originX,
+          originY: current.originY,
+          width: nodeW,
+          height: nodeH,
+          shiftX: 0,
+          shiftY: 0,
           minY: current.originY,
-          maxY: current.originY + nodeH
+          maxY: current.originY + nodeH,
+          topSkyline: null,
+          bottomSkyline: null
         };
-        positions.set(current.node.canvasNode.id, {
-          x: current.originX,
-          y: current.originY
-        });
         if (current.parent)
           current.parent.children.push(entry);
         entries.push(entry);
@@ -47463,114 +48162,161 @@ var {
             forcedDirection: current.forcedDirection || isDirectionOverride,
             originX: childX,
             originY: 0,
-            parent: entry,
-            children: []
+            parent: entry
           });
         }
       }
-      const collectRectangles = (root) => {
-        const rectangles = [];
-        const stack = [root];
-        while (stack.length > 0) {
-          const current = stack.pop();
-          const position = positions.get(current.node.canvasNode.id);
-          if (position) {
-            rectangles.push({
-              left: position.x,
-              right: position.x + (current.node.canvasNode.width || this.config.nodeWidth),
-              top: position.y,
-              bottom: position.y + (current.node.canvasNode.height || this.config.nodeHeight)
-            });
-          }
-          for (let index = current.children.length - 1; index >= 0; index--)
-            stack.push(current.children[index]);
-        }
-        return rectangles;
-      };
-      const shiftSubtree = (root, dx, dy) => {
-        if (dx === 0 && dy === 0)
+
+      const compact = this.compactVerticalGap();
+      const xClearance = Math.max(8, this.config.verticalGap);
+      const needTopBottomSkyline = internal.needSkyline !== false;
+      const buildEntrySkylines = (root) => {
+        if (root.topSkyline) return;
+        if (root.children.length === 0) {
+          root.topSkyline = {
+            segs: [{ x0: root.originX, x1: root.originX + root.width, y: root.originY }],
+            dy: 0
+          };
+          root.bottomSkyline = {
+            segs: [{ x0: root.originX, x1: root.originX + root.width, y: root.originY + root.height }],
+            dy: 0
+          };
           return;
-        const stack = [root];
-        while (stack.length > 0) {
-          const current = stack.pop();
-          const position = positions.get(current.node.canvasNode.id);
-          if (position) {
-            positions.set(current.node.canvasNode.id, {
-              x: position.x + dx,
-              y: position.y + dy
-            });
-          }
-          current.minX += dx;
-          current.maxX += dx;
-          current.minY += dy;
-          current.maxY += dy;
-          for (let index = current.children.length - 1; index >= 0; index--)
-            stack.push(current.children[index]);
         }
+        // root.topSkyline === null guarantees every node in this subtree has <= 1 child
+        // (a single-child chain whose skyline construction was deferred). Walk the chain
+        // once, sort by x0, and coalesce into exact top/bottom skylines.
+        const chainRects = [];
+        let cur = root;
+        let accX = 0;
+        let accY = 0;
+        while (cur) {
+          const x0 = cur.originX + accX;
+          const x1 = x0 + cur.width;
+          const y0 = cur.originY + accY;
+          const y1 = y0 + cur.height;
+          chainRects.push({ x0, x1, y0, y1 });
+          const next = cur.children.length > 0 ? cur.children[0] : null;
+          if (next) {
+            accX += next.shiftX;
+            accY += next.shiftY;
+          }
+          cur = next;
+        }
+        chainRects.sort((a, b) => a.x0 - b.x0);
+        let tSky = { segs: [], dy: 0 };
+        let bSky = { segs: [], dy: 0 };
+        for (let i = 0; i < chainRects.length; i++) {
+          const rect = chainRects[i];
+          tSky = insertSingleSegment(tSky, rect.x0, rect.x1, rect.y0, "min");
+          bSky = insertSingleSegment(bSky, rect.x0, rect.x1, rect.y1, "max");
+        }
+        root.topSkyline = tSky;
+        root.bottomSkyline = bSky;
       };
       for (let index = entries.length - 1; index >= 0; index--) {
         const entry = entries[index];
-        if (entry.children.length === 0)
+        const children = entry.children;
+        if (children.length === 0)
           continue;
-        let xOffsets = [0];
-        let yOffsets = [0];
-        if (entry.children.length > 1) {
-          const childSubtrees = entry.children.map((child) => ({
-            contour: /* @__PURE__ */ new Map(),
-            rectangles: collectRectangles(child)
-          }));
-          // Children of one topic always read as a single vertical column;
-          // folding them into side-by-side bands made sibling order ambiguous
-          // and routed edges through neighbouring cards.
-          const packed = this.foldPack(
-            childSubtrees,
-            entry.children.map((child) => (child.direction === "left" ? -1 : 1)),
-            null,
-            { fold: false }
-          );
-          xOffsets = packed.xOffsets;
-          yOffsets = packed.yOffsets;
+        if (children.length === 1) {
+          const child = children[0];
+          const centerShift = entry.originY + entry.height / 2 - (child.minY + child.maxY) / 2;
+          child.shiftY += centerShift;
+          entry.minY = Math.min(entry.minY, child.minY + centerShift);
+          entry.maxY = Math.max(entry.maxY, child.maxY + centerShift);
+          if (child.topSkyline) {
+            child.topSkyline.dy += centerShift;
+            child.bottomSkyline.dy += centerShift;
+            entry.topSkyline = insertSingleSegment(child.topSkyline, entry.originX, entry.originX + entry.width, entry.originY, "min");
+            entry.bottomSkyline = insertSingleSegment(child.bottomSkyline, entry.originX, entry.originX + entry.width, entry.originY + entry.height, "max");
+            child.topSkyline = null;
+            child.bottomSkyline = null;
+          }
+          continue;
+        }
+        const yOffsets = new Float64Array(children.length);
+        let combinedBottom = { segs: [], dy: 0 };
+        for (let i = 0; i < children.length; i++) {
+          const child = children[i];
+          buildEntrySkylines(child);
+          const shift = i === 0 ? 0 : computeSkylineShift(combinedBottom, child.topSkyline, 0, compact);
+          yOffsets[i] = shift;
+          const expanded = expandSkylineX({ segs: child.bottomSkyline.segs, dy: child.bottomSkyline.dy + shift }, xClearance);
+          combinedBottom = i === 0 ? expanded : mergeTwoSkylines(combinedBottom, expanded, "max");
         }
         let blockTop = Infinity;
         let blockBottom = -Infinity;
-        for (let childIndex = 0; childIndex < entry.children.length; childIndex++) {
-          const child = entry.children[childIndex];
-          blockTop = Math.min(blockTop, child.minY + yOffsets[childIndex]);
-          blockBottom = Math.max(blockBottom, child.maxY + yOffsets[childIndex]);
+        for (let i = 0; i < children.length; i++) {
+          const child = children[i];
+          const top = child.minY + yOffsets[i];
+          const bottom = child.maxY + yOffsets[i];
+          if (top < blockTop) blockTop = top;
+          if (bottom > blockBottom) blockBottom = bottom;
         }
-        const position = positions.get(entry.node.canvasNode.id);
-        const nodeH = entry.node.canvasNode.height || this.config.nodeHeight;
-        const centerShift = position.y + nodeH / 2 - (blockTop + blockBottom) / 2;
-        for (let childIndex = 0; childIndex < entry.children.length; childIndex++)
-          shiftSubtree(entry.children[childIndex], xOffsets[childIndex], yOffsets[childIndex] + centerShift);
-        for (const child of entry.children) {
-          entry.minX = Math.min(entry.minX, child.minX);
-          entry.maxX = Math.max(entry.maxX, child.maxX);
-          entry.minY = Math.min(entry.minY, child.minY);
-          entry.maxY = Math.max(entry.maxY, child.maxY);
+        const centerShift = entry.originY + entry.height / 2 - (blockTop + blockBottom) / 2;
+        let topSky = { segs: [{ x0: entry.originX, x1: entry.originX + entry.width, y: entry.originY }], dy: 0 };
+        let bottomSky = { segs: [{ x0: entry.originX, x1: entry.originX + entry.width, y: entry.originY + entry.height }], dy: 0 };
+        let minY = entry.minY;
+        let maxY = entry.maxY;
+        for (let i = 0; i < children.length; i++) {
+          const child = children[i];
+          const dy = yOffsets[i] + centerShift;
+          child.shiftY += dy;
+          const cMinY = child.minY + dy;
+          const cMaxY = child.maxY + dy;
+          if (cMinY < minY) minY = cMinY;
+          if (cMaxY > maxY) maxY = cMaxY;
+          child.topSkyline.dy += dy;
+          child.bottomSkyline.dy += dy;
+          topSky = mergeTwoSkylines(topSky, child.topSkyline, "min");
+          bottomSky = mergeTwoSkylines(bottomSky, child.bottomSkyline, "max");
+          child.topSkyline = null;
+          child.bottomSkyline = null;
+        }
+        entry.topSkyline = topSky;
+        entry.bottomSkyline = bottomSky;
+        entry.minY = minY;
+        entry.maxY = maxY;
+      }
+
+      // Single O(N) preorder pass to materialize final coordinates.
+      const rootEntry = entries[0];
+      if (needTopBottomSkyline && !rootEntry.topSkyline) {
+        buildEntrySkylines(rootEntry);
+      }
+      const wantRects = internal.collectRectangles !== false;
+      const contour = wantRects ? /* @__PURE__ */ new Map() : null;
+      const rectangles = wantRects ? [] : null;
+      const stack = [{ entry: rootEntry, accX: rootEntry.shiftX, accY: rootEntry.shiftY }];
+      while (stack.length > 0) {
+        const { entry, accX, accY } = stack.pop();
+        const x = entry.originX + accX;
+        const y = entry.originY + accY;
+        positions.set(entry.node.canvasNode.id, { x, y });
+        if (wantRects) {
+          const extent = contour.get(entry.depth);
+          if (extent) {
+            if (y < extent.top) extent.top = y;
+            if (y + entry.height > extent.bottom) extent.bottom = y + entry.height;
+          } else {
+            contour.set(entry.depth, { top: y, bottom: y + entry.height });
+          }
+          rectangles.push({ left: x, right: x + entry.width, top: y, bottom: y + entry.height });
+        }
+        for (let i = entry.children.length - 1; i >= 0; i--) {
+          const child = entry.children[i];
+          stack.push({ entry: child, accX: accX + child.shiftX, accY: accY + child.shiftY });
         }
       }
-      const contour = /* @__PURE__ */ new Map();
-      const rectangles = [];
-      for (const entry of entries) {
-        const position = positions.get(entry.node.canvasNode.id);
-        const height = entry.node.canvasNode.height || this.config.nodeHeight;
-        const width = entry.node.canvasNode.width || this.config.nodeWidth;
-        const extent = contour.get(entry.depth);
-        if (extent) {
-          extent.top = Math.min(extent.top, position.y);
-          extent.bottom = Math.max(extent.bottom, position.y + height);
-        } else {
-          contour.set(entry.depth, { top: position.y, bottom: position.y + height });
-        }
-        rectangles.push({
-          left: position.x,
-          right: position.x + width,
-          top: position.y,
-          bottom: position.y + height
-        });
-      }
-      return { contour, rectangles };
+      return {
+        contour,
+        rectangles,
+        topSkyline: rootEntry.topSkyline,
+        bottomSkyline: rootEntry.bottomSkyline,
+        minY: rootEntry.minY,
+        maxY: rootEntry.maxY
+      };
     }
     /**
      * Compacted vertical gutter used between stacked cards: 70% of the
@@ -47613,16 +48359,8 @@ var {
       return Math.round(this.config.horizontalGap * factor);
     }
     /**
-     * Pack subtrees into outward bands.
-     *
-     * Cards stack downward at compactVerticalGap(), but a band holds at most
-     * three subtrees and at most nodeHeight*12 of stacked extent — past either
-     * limit the packing folds into the next OUTWARD band (a horizontal offset
-     * along `signs`), so tall or dense sibling sets spread sideways instead of
-     * draping into a ribbon. Bands never share an x-range, so they reuse the
-     * same vertical levels freely — which is what keeps a folded map compact in
-     * both axes at once. Options let callers stack at the full gap without
-     * folding (packSubtrees).
+     * Pack subtrees into outward bands using an O(S) X-skyline for exact
+     * collision-free stacking.
      */
     foldPack(subtrees, signs, seedRect = null, options = {}) {
       const compact = options.gap ?? this.compactVerticalGap();
@@ -47638,10 +48376,10 @@ var {
         const rectangles = sub.rectangles || [];
         let top = Infinity, bottom = -Infinity, left = Infinity, right = -Infinity;
         for (const rectangle of rectangles) {
-          top = Math.min(top, rectangle.top);
-          bottom = Math.max(bottom, rectangle.bottom);
-          left = Math.min(left, rectangle.left);
-          right = Math.max(right, rectangle.right);
+          if (rectangle.top < top) top = rectangle.top;
+          if (rectangle.bottom > bottom) bottom = rectangle.bottom;
+          if (rectangle.left < left) left = rectangle.left;
+          if (rectangle.right > right) right = rectangle.right;
         }
         return { top, bottom, height: bottom - top, width: right - left };
       });
@@ -47667,27 +48405,20 @@ var {
         band.count++;
         xOffsets.push(sign * band.index * pitch || 0);
       }
+      let bottomSkyline = seedRect
+        ? { segs: [{ x0: seedRect.left - xClearance, x1: seedRect.right + xClearance, y: seedRect.bottom }], dy: 0 }
+        : { segs: [], dy: 0 };
       const yOffsets = [];
       for (let i = 0; i < subtrees.length; i++) {
         const sub = subtrees[i];
-        const shifted = (sub.rectangles || []).map((rectangle) => ({
-          left: rectangle.left + xOffsets[i],
-          right: rectangle.right + xOffsets[i],
-          top: rectangle.top,
-          bottom: rectangle.bottom
-        }));
-        let shift = 0;
-        for (const rectangle of shifted) {
-          for (const previous of combinedRectangles) {
-            const overlapsHorizontally = rectangle.left < previous.right + xClearance
-              && rectangle.right > previous.left - xClearance;
-            if (!overlapsHorizontally)
-              continue;
-            const needed = previous.bottom + compact - rectangle.top;
-            if (needed > shift)
-              shift = needed;
-          }
+        const dx = xOffsets[i];
+        const rects = sub.rectangles || [];
+        let topSky = { segs: [], dy: 0 };
+        for (let r = 0; r < rects.length; r++) {
+          const rect = rects[r];
+          topSky = insertSingleSegment(topSky, rect.left + dx, rect.right + dx, rect.top, "min");
         }
+        const shift = computeSkylineShift(bottomSkyline, topSky, 0, compact);
         yOffsets.push(shift);
         for (const [d, ext] of sub.contour || []) {
           const moved = { top: ext.top + shift, bottom: ext.bottom + shift };
@@ -47701,21 +48432,23 @@ var {
             combinedContour.set(d, { ...moved });
           }
         }
-        for (const rectangle of shifted) {
-          combinedRectangles.push({
-            left: rectangle.left,
-            right: rectangle.right,
-            top: rectangle.top + shift,
-            bottom: rectangle.bottom + shift
-          });
+        let subBottom = { segs: [], dy: 0 };
+        for (let r = 0; r < rects.length; r++) {
+          const rect = rects[r];
+          const left = rect.left + dx;
+          const right = rect.right + dx;
+          const top = rect.top + shift;
+          const bottom = rect.bottom + shift;
+          subBottom = insertSingleSegment(subBottom, left - xClearance, right + xClearance, bottom, "max");
+          combinedRectangles.push({ left, right, top, bottom });
         }
+        bottomSkyline = bottomSkyline.segs.length === 0 ? subBottom : mergeTwoSkylines(bottomSkyline, subBottom, "max");
       }
       return { xOffsets, yOffsets, combinedContour, combinedRectangles };
     }
     /**
      * Stack subtrees vertically at the FULL configured gap, never folding:
-     * neighboring cards keep their complete visual gutter. Same collision
-     * engine as foldPack, without the band folding and with no compaction.
+     * neighboring cards keep their complete visual gutter.
      */
     packSubtrees(subtrees) {
       return this.foldPack(subtrees, subtrees.map(() => 1), null, {
@@ -47733,18 +48466,16 @@ var {
     }
     /**
      * Pull every complete subtree inward toward its parent like a spring whose
-     * rest length is the adaptive horizontal gap. Parents settle before
-     * children (breadth-first), each subtree translating as a unit so internal
-     * geometry survives; the gap floor is what keeps pulled cards from
-     * colliding.
+     * rest length is the adaptive horizontal gap.
      */
     compactHorizontalSprings(canvas, roots, positions) {
       const gap = this.getAdaptiveHorizontalGap(roots);
       const queue = [];
       for (let index = (roots || []).length - 1; index >= 0; index--)
         queue.push(roots[index]);
-      while (queue.length > 0) {
-        const node = queue.shift();
+      let head = 0;
+      while (head < queue.length) {
+        const node = queue[head++];
         const parentPos = positions.get(node.canvasNode.id);
         for (const child of node.children) {
           const childPos = positions.get(child.canvasNode.id);
@@ -47783,31 +48514,31 @@ var {
       const group = canvas.nodes.get(groupId);
       if (!group)
         return;
-      const forest = buildForest(canvas, { includeHidden: false });
+      const groupIds = getGroupIds(canvas);
+      const forest = buildForest(canvas, { includeHidden: false, groupIds });
       if (forest.length === 0)
         return;
-      // Resolve every grouped topic from this one forest instead of rebuilding it
-      // once per root.
-      const treeIndex = new Map();
-      const pending = [];
-      for (let index = forest.length - 1; index >= 0; index--)
-        pending.push(forest[index]);
-      while (pending.length > 0) {
-        const root = pending.pop();
-        treeIndex.set(root.canvasNode.id, root);
-        for (let index = root.children.length - 1; index >= 0; index--)
-          pending.push(root.children[index]);
-      }
+      const edgeIndex = buildEdgeIndex(canvas);
       const roots = forest.filter((root) => {
         const cx = root.canvasNode.x + root.canvasNode.width / 2;
         const cy = root.canvasNode.y + root.canvasNode.height / 2;
         return cx >= group.x && cx <= group.x + group.width && cy >= group.y && cy <= group.y + group.height;
       });
+      const internalPositions = new Map();
       for (const root of roots) {
-        this.layoutTreeNodeChildren(canvas, treeIndex.get(root.canvasNode.id));
+        this.layoutTreeNodeChildren(canvas, root, null, {
+          edgeIndex,
+          collectIntoPositions: internalPositions
+        });
       }
-      if (roots.length <= 1)
+      if (internalPositions.size > 0) {
+        this.applyPositions(canvas, internalPositions, { animate: false, persist: false });
+      }
+      if (roots.length <= 1) {
+        updateAllEdgeSides(canvas);
+        canvas.requestSave();
         return;
+      }
       const treeBboxes = roots.map((root) => ({
         root,
         bbox: this.getTreeBbox(root, canvas)
@@ -47898,47 +48629,74 @@ var {
       return { minX, minY, maxX, maxY };
     }
     /**
-     * Apply calculated positions to canvas nodes.
+     * Apply calculated positions to canvas nodes, touching only nodes that
+     * actually moved and only visible edges connected to moved nodes.
      */
     applyPositions(canvas, positions, options = {}) {
-      var _a, _b;
       const animate = options.animate ?? this.config.animate;
       const persist = options.persist !== false;
+      const movedIds = new Set();
+      const animatedNodes = [];
       for (const [nodeId, pos] of positions) {
         const node = canvas.nodes.get(nodeId);
         if (!node)
           continue;
+        const dx = Math.abs((Number(node.x) || 0) - pos.x);
+        const dy = Math.abs((Number(node.y) || 0) - pos.y);
+        if (!animate) {
+          node.nodeEl?.removeClass?.("mindmap-animating");
+        }
+        if (dx <= 0.01 && dy <= 0.01)
+          continue;
         if (animate) {
-          (_a = node.nodeEl) == null ? void 0 : _a.addClass("mindmap-animating");
-        } else {
-          (_b = node.nodeEl) == null ? void 0 : _b.removeClass("mindmap-animating");
+          node.nodeEl?.addClass?.("mindmap-animating");
+          animatedNodes.push(node);
         }
         node.moveTo({ x: pos.x, y: pos.y });
+        movedIds.add(nodeId);
       }
-      for (const edge of canvas.edges.values()) {
-        edge.render?.();
-      }
-      if (persist)
-        canvas.requestSave();
-      canvas.requestFrame();
-      if (animate) {
-        setTimeout(() => {
-          var _a2;
-          for (const node of canvas.nodes.values()) {
-            (_a2 = node.nodeEl) == null ? void 0 : _a2.removeClass("mindmap-animating");
-          }
-          for (const edge of canvas.edges.values()) {
+      const renderedEdges = [];
+      if (movedIds.size > 0) {
+        for (const edge of canvas.edges.values()) {
+          if (edge.__mindMapPreview || isHiddenEdge(edge)) continue;
+          const fromId = edge.from?.node?.id;
+          const toId = edge.to?.node?.id;
+          if (movedIds.has(fromId) || movedIds.has(toId)) {
             edge.render?.();
+            renderedEdges.push(edge);
+          }
+        }
+        if (persist)
+          canvas.requestSave();
+        canvas.requestFrame();
+      }
+      if (animate && animatedNodes.length > 0) {
+        const prev = this._animationTimers.get(canvas);
+        const pendingNodes = prev ? prev.nodes : new Set();
+        const pendingEdges = prev ? prev.edges : new Set();
+        if (prev) clearTimeout(prev.timer);
+        for (let i = 0; i < animatedNodes.length; i++) pendingNodes.add(animatedNodes[i]);
+        for (let i = 0; i < renderedEdges.length; i++) pendingEdges.add(renderedEdges[i]);
+        const state = { timer: null, nodes: pendingNodes, edges: pendingEdges };
+        state.timer = setTimeout(() => {
+          if (this._animationTimers.get(canvas) === state)
+            this._animationTimers.delete(canvas);
+          for (const animatedNode of state.nodes) {
+            animatedNode.nodeEl?.removeClass?.("mindmap-animating");
+          }
+          for (const edge of state.edges) {
+            if (!isHiddenEdge(edge)) edge.render?.();
           }
         }, 350);
+        this._animationTimers.set(canvas, state);
       }
     }
     /**
      * A floating topic is a card that participates in no edge: neither a map
-     * topic nor the child of one. Media cards, notes and loose text cards all
-     * qualify, so the automatic layout treats them as movable obstacles.
+     * topic nor the child of one. Hidden collapsed descendants are ignored so
+     * collapsed branches act as single obstacles.
      */
-    collectFloatingNodes(canvas, groupIds = getGroupIds(canvas)) {
+    collectFloatingNodes(canvas, groupIds = getGroupIds(canvas), visibleIds = null) {
       const connected = /* @__PURE__ */ new Set();
       for (const edge of canvas.edges.values()) {
         if (edge?.__mindMapPreview)
@@ -47955,18 +48713,19 @@ var {
       for (const node of canvas.nodes.values()) {
         if (!node || groupIds.has(node.id) || node.unknownData?.type === "group")
           continue;
-        if (connected.has(node.id))
+        if (connected.has(node.id)) {
+          if (visibleIds && !visibleIds.has(node.id)) continue;
+          if (!visibleIds && isHiddenNode(node)) continue;
           anchored.push(node);
-        else
+        } else {
           floating.push(node);
+        }
       }
       return { floating, anchored };
     }
     /**
      * Nudge floating topics out of the way of a laid-out map without moving the
-     * map itself. Each pass pushes every overlap along its shallowest axis; the
-     * damping factor turns the discrete axis-aligned resolution into a stable
-     * settle instead of a ping-pong between two obstacles.
+     * map itself.
      */
     resolveFloatingOverlaps(nodes, obstacles, padding = 8, options = {}) {
       const maxPasses = options.maxPasses ?? 30;
@@ -47993,9 +48752,9 @@ var {
           let dy = 0;
           const resolve = (other) => {
             const overlapX = Math.min(rect.right, other.right) - Math.max(rect.left, other.left) + padding;
+            if (overlapX <= 0) return;
             const overlapY = Math.min(rect.bottom, other.bottom) - Math.max(rect.top, other.top) + padding;
-            if (overlapX <= 0 || overlapY <= 0)
-              return;
+            if (overlapY <= 0) return;
             const centerX = (rect.left + rect.right) / 2;
             const centerY = (rect.top + rect.bottom) / 2;
             const otherCenterX = (other.left + other.right) / 2;
@@ -48005,9 +48764,10 @@ var {
             else
               dy += (centerY < otherCenterY ? -1 : 1) * overlapY;
           };
-          for (const obstacle of obstacles)
-            resolve(obstacle);
-          for (const other of nodes) {
+          for (let i = 0; i < obstacles.length; i++)
+            resolve(obstacles[i]);
+          for (let i = 0; i < nodes.length; i++) {
+            const other = nodes[i];
             if (other.id === node.id)
               continue;
             resolve(rectOf(other, positions.get(other.id)));
@@ -48027,12 +48787,15 @@ var {
     }
     /**
      * Move every floating topic clear of the connected mind map(s) on a Canvas.
-     * Returns the ids that actually moved so callers can decide whether to save.
      */
     displaceFloatingNodes(canvas, options = {}) {
       if (!canvas?.nodes || !canvas?.edges)
         return [];
-      const { floating, anchored } = this.collectFloatingNodes(canvas);
+      const { floating, anchored } = this.collectFloatingNodes(
+        canvas,
+        options.groupIds || getGroupIds(canvas),
+        options.visibleIds || null
+      );
       if (floating.length === 0 || anchored.length === 0)
         return [];
       const padding = Math.max(
@@ -48075,36 +48838,60 @@ var {
       this.palette = palette != null ? palette : DEFAULT_PALETTE;
     }
     /**
-     * Apply auto-coloring to all branches.
+     * Apply auto-coloring to all branches in O(N + E), touching only nodes and
+     * edges whose color actually changed.
      */
     applyColors(canvas) {
       // Colors persist with the saved hierarchy, including a collapsed subtree.
-      const forest = buildForest(canvas);
+      const query = this.canvasApi?.getGraphQuery?.(canvas);
+      const forest = query?.forest || buildForest(canvas);
       if (forest.length === 0)
         return;
-      for (const root of forest) {
-        root.children.forEach((child, index) => {
-          const color = this.palette[index % this.palette.length];
-          this.colorBranch(canvas, child, color);
-        });
+      const incomingEdgeByNodeId = new Map();
+      for (const edge of canvas?.edges?.values?.() || []) {
+        if (!edge || edge.__mindMapPreview) continue;
+        const toId = edge.to?.node?.id;
+        if (toId && !incomingEdgeByNodeId.has(toId))
+          incomingEdgeByNodeId.set(toId, edge);
       }
-      canvas.requestSave();
-      canvas.requestFrame();
+      let changed = false;
+      for (const root of forest) {
+        for (let index = 0; index < root.children.length; index++) {
+          const child = root.children[index];
+          const color = this.palette[index % this.palette.length];
+          if (this.colorBranch(canvas, child, color, incomingEdgeByNodeId))
+            changed = true;
+        }
+      }
+      if (changed) {
+        canvas.requestSave();
+        canvas.requestFrame();
+      }
     }
     /**
      * Color a single branch (node + all descendants + edges).
      */
-    colorBranch(canvas, node, color) {
+    colorBranch(canvas, node, color, incomingEdgeByNodeId = null) {
+      let changed = false;
       const stack = [node];
       while (stack.length > 0) {
         const current = stack.pop();
-        current.canvasNode.setColor(color);
-        const incomingEdge = this.findIncomingEdge(canvas, current.canvasNode);
-        if (incomingEdge)
+        const cn = current.canvasNode;
+        if (cn.color !== color) {
+          cn.setColor(color);
+          changed = true;
+        }
+        const incomingEdge = incomingEdgeByNodeId
+          ? incomingEdgeByNodeId.get(cn.id)
+          : this.findIncomingEdge(canvas, cn);
+        if (incomingEdge && incomingEdge.color !== color) {
           incomingEdge.setColor(color);
+          changed = true;
+        }
         for (let index = current.children.length - 1; index >= 0; index--)
           stack.push(current.children[index]);
       }
+      return changed;
     }
     /**
      * Find the edge pointing TO this node.
@@ -48237,6 +49024,8 @@ var {
   		this.zoomPadding = 0;
   		/** Opens the existing map outline search for Cmd/Ctrl+F. */
   		this.onFindRequested = null;
+  		/** Buffers printable keystrokes while a newly entered CodeMirror editor is mounting. */
+  		this.pendingEditInput = null;
   	}
   	register() {
   		this.plugin.addCommand({
@@ -48627,40 +49416,81 @@ var {
   			doc.addEventListener('keydown', handler, true);
   			documents.add(doc);
   		};
+  		const attachIframe = (iframe) => {
+  			if (!iframe) return;
+  			if (!iframes.has(iframe)) {
+  				const loadHandler = () =>
+  					attachDocument(iframe.contentDocument);
+  				iframe.addEventListener('load', loadHandler);
+  				iframes.set(iframe, loadHandler);
+  			}
+  			if (iframe.contentDocument)
+  				attachDocument(iframe.contentDocument);
+  		};
   		const scanEditorDocuments = () => {
   			for (const node of canvas.nodes.values()) {
-  				var _a;
-  				const iframe =
-  					(_a = node.contentEl) == null
-  						? void 0
-  						: _a.querySelector('iframe');
-  				if (!iframe) continue;
-  				if (!iframes.has(iframe)) {
-  					const loadHandler = () =>
-  						attachDocument(iframe.contentDocument);
-  					iframe.addEventListener('load', loadHandler);
-  					iframes.set(iframe, loadHandler);
-  				}
-  				if (iframe.contentDocument)
-  					attachDocument(iframe.contentDocument);
+  				const iframe = node.contentEl?.querySelector?.('iframe');
+  				if (iframe) attachIframe(iframe);
+  			}
+  		};
+  		const scanAddedSubtreeForIframes = (rootEl) => {
+  			if (!rootEl || rootEl.nodeType !== 1) return;
+  			if (rootEl.tagName === 'IFRAME') {
+  				attachIframe(rootEl);
+  				return;
+  			}
+  			if (typeof rootEl.querySelectorAll === 'function') {
+  				const found = rootEl.querySelectorAll('iframe');
+  				for (let i = 0; i < found.length; i++) attachIframe(found[i]);
   			}
   		};
   		canvas.wrapperEl.addEventListener('keydown', handler, true);
   		scanEditorDocuments();
-  		const observer = new MutationObserver(() => {
-  			scanEditorDocuments();
-  			refreshPriorityScopes();
+  		let scopeRefreshQueued = false;
+  		const queueScopeRefresh = () => {
+  			if (scopeRefreshQueued) return;
+  			scopeRefreshQueued = true;
+  			requestAnimationFrame(() => {
+  				scopeRefreshQueued = false;
+  				refreshPriorityScopes();
+  			});
+  		};
+  		const observer = new MutationObserver((records) => {
+  			let needsScopeRefresh = false;
+  			for (let i = 0; i < records.length; i++) {
+  				const record = records[i];
+  				const target = record.target;
+  				// Ignore internal CodeMirror typing mutations — they never add iframes or scopes.
+  				if (target?.closest?.('.cm-editor')) continue;
+  				const added = record.addedNodes;
+  				for (let j = 0; j < added.length; j++) {
+  					const el = added[j];
+  					if (el.nodeType !== 1) continue;
+  					if (el.tagName === 'IFRAME' || el.classList?.contains?.('canvas-node') || el.classList?.contains?.('canvas-node-content')) {
+  						scanAddedSubtreeForIframes(el);
+  						needsScopeRefresh = true;
+  					} else if (el.querySelector?.('iframe')) {
+  						scanAddedSubtreeForIframes(el);
+  						needsScopeRefresh = true;
+  					}
+  				}
+  			}
+  			if (needsScopeRefresh) queueScopeRefresh();
   		});
   		observer.observe(canvas.wrapperEl, { childList: true, subtree: true });
-  		const focusHandler = () => {
-  			scanEditorDocuments();
-  			refreshPriorityScopes();
+  		const focusHandler = (event) => {
+  			const target = event?.target;
+  			const card = target?.closest?.('.canvas-node');
+  			if (card) scanAddedSubtreeForIframes(card);
+  			else scanEditorDocuments();
+  			queueScopeRefresh();
   		};
-  		const pointerHandler = () => refreshPriorityScopes();
+  		const pointerHandler = () => queueScopeRefresh();
   		canvas.wrapperEl.addEventListener('focusin', focusHandler, true);
   		canvas.wrapperEl.addEventListener('pointerdown', pointerHandler, true);
   		const refreshRaf = requestAnimationFrame(refreshPriorityScopes);
   		return () => {
+  			this.clearPendingEditInput();
   			cancelAnimationFrame(refreshRaf);
   			for (const [scope, bindings] of priorityBindings) {
   				for (const binding of bindings) {
@@ -48694,6 +49524,9 @@ var {
   			iframes.clear();
   		};
   	}
+  	cachedGroupIds(canvas) {
+  		return this.canvasApi?.getGraphQuery?.(canvas)?.groupIds || getGroupIds(canvas);
+  	}
   	shouldCaptureArrow(canvas, event) {
   		if (!event || event.isComposing || event.defaultPrevented) return false;
   		if (
@@ -48707,7 +49540,7 @@ var {
   		return (
   			!!node &&
   			!node.isEditing &&
-  			!getGroupIds(canvas).has(node.id) &&
+  			!this.cachedGroupIds(canvas).has(node.id) &&
   			!this.isEditableTarget(event.target)
   		);
   	}
@@ -48764,7 +49597,7 @@ var {
   		return (
   			!!node &&
   			!node.isEditing &&
-  			!getGroupIds(canvas).has(node.id) &&
+  			!this.cachedGroupIds(canvas).has(node.id) &&
   			!this.isEditableTarget(event.target)
   		);
   	}
@@ -48812,11 +49645,16 @@ var {
   			return;
   		}
   		const node = this.canvasApi.getSelectedNode(canvas);
-  		if (!node || getGroupIds(canvas).has(node.id)) return;
+  		if (!node) return;
   		if (node.isEditing) {
+  			// If a newly created/entered topic's CodeMirror surface is still mounting
+  			// and does not have DOM focus yet, buffer printable keys & Backspace so
+  			// zero early keystrokes are skipped or inserted out of order.
+  			if (this.capturePendingEditKeystroke(node, event)) return;
   			this.handleEditingKeydown(canvas, node, event);
   			return;
   		}
+  		if (this.cachedGroupIds(canvas).has(node.id)) return;
   		if (this.isEditableTarget(event.target)) return;
   		if (
   			event.key === 'Tab' &&
@@ -48957,35 +49795,152 @@ var {
   		event.preventDefault();
   		event.stopImmediatePropagation();
   	}
+  	clearPendingEditInput() {
+  		const pending = this.pendingEditInput;
+  		if (!pending) return;
+  		if (pending.timer !== null) {
+  			clearTimeout(pending.timer);
+  			pending.timer = null;
+  		}
+  		this.pendingEditInput = null;
+  	}
+  	isEditorViewFocused(node, view) {
+  		if (!view) return false;
+  		if (view.hasFocus === true) return true;
+  		const contentDOM = view.contentDOM;
+  		const active = contentDOM?.ownerDocument?.activeElement;
+  		return Boolean(active && contentDOM && (active === contentDOM || contentDOM.contains?.(active)));
+  	}
+  	capturePendingEditKeystroke(node, event) {
+  		const pending = this.pendingEditInput;
+  		if (!pending || pending.node !== node) return false;
+  		if (this.isEditableTarget(event.target)) {
+  			// The editor now receives native events directly; flush any earlier
+  			// buffered prefix immediately before letting this keystroke land.
+  			this.flushPendingEditInput();
+  			return false;
+  		}
+  		if (this.isPrintableKey(event)) {
+  			this.consume(event);
+  			pending.text += event.key;
+  			this.flushPendingEditInput();
+  			return true;
+  		}
+  		if (event.key === 'Backspace' && !event.ctrlKey && !event.metaKey && !event.altKey && pending.text.length > 0) {
+  			this.consume(event);
+  			pending.text = pending.text.slice(0, -1);
+  			return true;
+  		}
+  		return false;
+  	}
+  	beginPendingEditSession(node, initialText = '') {
+  		if (this.pendingEditInput && this.pendingEditInput.node === node) {
+  			if (initialText) this.pendingEditInput.text += initialText;
+  			this.flushPendingEditInput();
+  			return;
+  		}
+  		this.clearPendingEditInput();
+  		const baseText = String(node?.text || '');
+  		this.pendingEditInput = {
+  			node,
+  			text: initialText || '',
+  			baseLength: baseText.length,
+  			attempts: 0,
+  			timer: null
+  		};
+  		this.flushPendingEditInput();
+  	}
+  	flushPendingEditInput() {
+  		const pending = this.pendingEditInput;
+  		if (!pending) return;
+  		const node = pending.node;
+  		const view = this.getEditorView(node);
+  		if (view) {
+  			const buffered = pending.text;
+  			const baseLength = pending.baseLength;
+  			this.clearPendingEditInput();
+  			if (buffered) {
+  				const docLen = view.state.doc.length;
+  				const main = view.state.selection?.main;
+  				if (docLen === baseLength) {
+  					// Normal case: editor mounted before any native typing landed.
+  					view.dispatch({
+  						changes: { from: docLen, to: docLen, insert: buffered },
+  						selection: { anchor: docLen + buffered.length }
+  					});
+  				} else if (baseLength === 0) {
+  					// Native typing already landed in a brand-new card before the
+  					// earlier buffered prefix flushed; prepend the prefix and
+  					// preserve the user's caret after everything typed so far.
+  					const nextAnchor = (main ? main.anchor : docLen) + buffered.length;
+  					const nextHead = (main ? main.head : docLen) + buffered.length;
+  					view.dispatch({
+  						changes: { from: 0, to: 0, insert: buffered },
+  						selection: { anchor: nextAnchor, head: nextHead }
+  					});
+  				} else {
+  					const insertAt = Math.min(baseLength, docLen);
+  					const nextAnchor = (main && main.anchor >= insertAt ? main.anchor : insertAt) + buffered.length;
+  					view.dispatch({
+  						changes: { from: insertAt, to: insertAt, insert: buffered },
+  						selection: { anchor: nextAnchor }
+  					});
+  				}
+  			}
+  			view.focus?.();
+  			return;
+  		}
+  		if (pending.timer !== null) return;
+  		if (pending.attempts >= 35) {
+  			const buffered = pending.text;
+  			this.clearPendingEditInput();
+  			if (buffered) {
+  				node.setText?.(`${node.text || ''}${buffered}`);
+  				if (!node.isEditing) node.startEditing?.();
+  			}
+  			return;
+  		}
+  		pending.attempts++;
+  		pending.timer = setTimeout(() => {
+  			if (this.pendingEditInput !== pending) return;
+  			pending.timer = null;
+  			this.flushPendingEditInput();
+  		}, 8);
+  	}
   	startEditing(canvas, node, initialText = '') {
   		if (this.onStartEditing?.(canvas, node, initialText) === true) return;
-  		for (const candidate of canvas.nodes.values()) {
-  			var _a;
-  			(_a = candidate.nodeEl) == null
-  				? void 0
-  				: _a.removeClass('tomindmap-navigation-selected');
+  		if (typeof this.canvasApi?.clearNavigationHighlight === 'function') {
+  			this.canvasApi.clearNavigationHighlight(canvas);
+  		} else {
+  			for (const candidate of canvas.nodes.values()) {
+  				candidate.nodeEl?.removeClass?.('tomindmap-navigation-selected');
+  			}
   		}
-  		node.startEditing();
-  		if (initialText) this.insertEditorTextWhenReady(node, initialText);
+  		if (!node.isEditing) node.startEditing();
+  		if (initialText) this.beginPendingEditSession(node, initialText);
+  		else if (!this.isEditorViewFocused(node, this.getEditorView(node)))
+  			this.beginPendingEditSession(node, '');
   	}
   	insertEditorTextWhenReady(node, text, attempt = 0) {
   		const view = this.getEditorView(node);
   		if (view) {
   			const end = view.state.doc.length;
-  			view.dispatch({ selection: { anchor: end } });
-  			view.dispatch({ changes: { from: end, to: end, insert: text } });
+  			view.dispatch({
+  				changes: { from: end, to: end, insert: text },
+  				selection: { anchor: end + text.length }
+  			});
   			view.focus();
   			return;
   		}
-  		if (attempt < 10) {
+  		if (attempt < 15) {
   			setTimeout(
   				() => this.insertEditorTextWhenReady(node, text, attempt + 1),
-  				20
+  				10
   			);
   			return;
   		}
   		node.setText(`${node.text || ''}${text}`);
-  		node.startEditing();
+  		if (!node.isEditing) node.startEditing();
   	}
   	insertEditorText(node, text) {
   		const view = this.getEditorView(node);
@@ -48998,6 +49953,16 @@ var {
   		view.focus();
   	}
   	commitEditorText(node) {
+  		if (this.pendingEditInput?.node === node) {
+  			this.flushPendingEditInput();
+  			if (this.pendingEditInput?.node === node) {
+  				const pendingText = this.pendingEditInput.text;
+  				this.clearPendingEditInput();
+  				if (pendingText && typeof node.setText === 'function') {
+  					node.setText(`${node.text || ''}${pendingText}`);
+  				}
+  			}
+  		}
   		const view = this.getEditorView(node);
   		if (!view) return null;
   		const text = view.state.doc.toString();
@@ -49009,6 +49974,7 @@ var {
   	finishEditing(canvas, node) {
   		var _a;
   		const view = this.commitEditorText(node);
+  		this.clearPendingEditInput();
   		view?.contentDOM?.blur?.();
   		(_a = this.onBeforeLeaveNode) == null ? void 0 : _a.call(this);
   		if (typeof node.blur === 'function') {
@@ -49029,6 +49995,7 @@ var {
   			? this.extractAndDeleteSelection(node)
   			: null;
   		if (wasEditing) this.commitEditorText(node);
+  		this.clearPendingEditInput();
   		(_a = this.onBeforeLeaveNode) == null ? void 0 : _a.call(this);
   		return { wasEditing, selectedText };
   	}
@@ -49039,6 +50006,8 @@ var {
   		if (selectedText) newNode.setText(selectedText);
   		this.finishMutation(canvas, node);
   		this.canvasApi.selectAndEdit(canvas, newNode, this.zoomPadding);
+  		if (!this.isEditorViewFocused(newNode, this.getEditorView(newNode)))
+  			this.beginPendingEditSession(newNode, '');
   		if (wasEditing) this.onLeaveEditedNode?.(canvas, node);
   	}
   	addSibling(canvas, node, before = false) {
@@ -49049,6 +50018,8 @@ var {
   		const parent = this.canvasApi.getParentNode(canvas, newNode);
   		this.finishMutation(canvas, parent || node);
   		this.canvasApi.selectAndEdit(canvas, newNode, this.zoomPadding);
+  		if (!this.isEditorViewFocused(newNode, this.getEditorView(newNode)))
+  			this.beginPendingEditSession(newNode, '');
   		if (wasEditing) this.onLeaveEditedNode?.(canvas, node);
   	}
   	addParent(canvas, node) {
@@ -49057,6 +50028,8 @@ var {
   		if (!newNode) return;
   		this.finishMutation(canvas, newNode);
   		this.canvasApi.selectAndEdit(canvas, newNode, this.zoomPadding);
+  		if (!this.isEditorViewFocused(newNode, this.getEditorView(newNode)))
+  			this.beginPendingEditSession(newNode, '');
   		if (wasEditing) this.onLeaveEditedNode?.(canvas, node);
   	}
   	deleteBranch(canvas, node) {
@@ -49128,7 +50101,7 @@ var {
   		// Spatial navigation shares layout's visible projection; floating topics
   		// remain roots in that forest and stay eligible.
   		const all = [];
-  		const visibleForest = buildForest(canvas, { includeHidden: false });
+  		const visibleForest = this.canvasApi?.getVisibleForest?.(canvas) || buildForest(canvas, { includeHidden: false });
   		for (const root of visibleForest) {
   			const stack = [root];
   			while (stack.length > 0) {
@@ -49435,6 +50408,11 @@ var {
   		if (typeof canvas.requestFrame === 'function') canvas.requestFrame();
   	}
   	navigateToRoot(canvas, node) {
+  		const root = this.canvasApi?.getAffectedRootNode?.(canvas, node);
+  		if (root) {
+  			this.canvasApi.selectForNavigation(canvas, root, this.zoomPadding);
+  			return;
+  		}
   		const forest = buildForest(canvas);
   		let tree = findTreeForNode(forest, node.id);
   		if (!tree) return;
@@ -49446,8 +50424,8 @@ var {
   		);
   	}
   	reorderTopic(canvas, node, delta) {
-  		const forest = buildForest(canvas);
-  		const tree = findTreeForNode(forest, node.id);
+  		const query = this.canvasApi?.getGraphQuery?.(canvas);
+  		const tree = query ? query.treeNodeOf(node) : findTreeForNode(buildForest(canvas), node.id);
   		if (!tree || !tree.parent) return;
   		const parentCx =
   			tree.parent.canvasNode.x + tree.parent.canvasNode.width / 2;
@@ -51759,6 +52737,7 @@ var {
     let activeDraggedNode = null;
     let originalLinks = [];
     let originalEdgeObjects = [];
+    let originalEdgesHidden = false;
     let originalParent = null;
     let sessionForest = [];
     let dragIndex = { descendantIds: new Set(), maps: [] };
@@ -51774,13 +52753,47 @@ var {
         .filter((edge) => edge !== previewEdge && !edge?.__mindMapPreview);
     }
 
+    function hashString32(str, seed) {
+      let h = seed | 0;
+      for (let i = 0; i < str.length; i++) {
+        h = Math.imul(h ^ str.charCodeAt(i), 16777619);
+      }
+      return h >>> 0;
+    }
+
     function permanentTopologySignature() {
-      const nodes = [...(canvas?.nodes?.keys?.() || [])].map(String).sort();
-      const edges = [...(canvas?.edges?.values?.() || [])]
-        .filter((edge) => !edge?.__mindMapPreview)
-        .map((edge) => `${edge?.from?.node?.id || ""}>${edge?.to?.node?.id || ""}`)
-        .sort();
-      return `${nodes.join(",")}|${edges.join(",")}`;
+      let nodeCount = 0;
+      let nXor = 0;
+      let nSum = 0;
+      for (const key of canvas?.nodes?.keys?.() || []) {
+        const s = String(key);
+        nodeCount++;
+        const h1 = hashString32(s, 0x811c9dc5);
+        const h2 = hashString32(s, 0x9e3779b1);
+        nXor = (nXor ^ h1) >>> 0;
+        nSum = (nSum + h2) >>> 0;
+      }
+      let edgeCount = 0;
+      let eXor = 0;
+      let eSum = 0;
+      for (const edge of canvas?.edges?.values?.() || []) {
+        if (!edge || edge.__mindMapPreview) continue;
+        const s = `${edge.from?.node?.id || ""}>${edge.to?.node?.id || ""}`;
+        edgeCount++;
+        const h1 = hashString32(s, 0x811c9dc5);
+        const h2 = hashString32(s, 0x9e3779b1);
+        eXor = (eXor ^ h1) >>> 0;
+        eSum = (eSum + h2) >>> 0;
+      }
+      return `${nodeCount}:${nXor}:${nSum}|${edgeCount}:${eXor}:${eSum}`;
+    }
+
+    function hideOriginalEdgesOnce() {
+      if (originalEdgesHidden) return;
+      originalEdgesHidden = true;
+      for (let i = 0; i < originalEdgeObjects.length; i++) {
+        setCanvasEdgeHidden(originalEdgeObjects[i], true);
+      }
     }
 
     function removePreview() {
@@ -51792,8 +52805,11 @@ var {
     }
 
     function resetState() {
-      for (const origEdge of originalEdgeObjects) {
-        setCanvasEdgeHidden(origEdge, false);
+      if (originalEdgesHidden) {
+        for (let i = 0; i < originalEdgeObjects.length; i++) {
+          setCanvasEdgeHidden(originalEdgeObjects[i], false);
+        }
+        originalEdgesHidden = false;
       }
       activeDraggedNode = null;
       originalLinks = [];
@@ -51820,11 +52836,13 @@ var {
       const moving = options?.movingNodes && options.movingNodes.length > 0
         ? options.movingNodes
         : (draggedNode ? [draggedNode] : []);
+      const seenEdges = new Set();
       originalEdgeObjects = [];
       for (const mNode of moving) {
         if (!mNode) continue;
         for (const edge of incomingEdges(mNode)) {
-          if (!originalEdgeObjects.includes(edge)) {
+          if (!seenEdges.has(edge)) {
+            seenEdges.add(edge);
             originalEdgeObjects.push(edge);
           }
         }
@@ -51837,9 +52855,8 @@ var {
       state = draggedNode ? "original" : "idle";
       finished = false;
       settledResult = null;
-      for (const origEdge of originalEdgeObjects) {
-        setCanvasEdgeHidden(origEdge, true);
-      }
+      originalEdgesHidden = false;
+      hideOriginalEdgesOnce();
       return originalParent;
     }
 
@@ -51873,6 +52890,7 @@ var {
         const cards = [];
         const parents = [];
         const depths = [];
+        let rootIndex = -1;
         const stack = root ? [{ tree: root, parent: -1 }] : [];
         while (stack.length > 0) {
           const { tree, parent } = stack.pop();
@@ -51885,6 +52903,7 @@ var {
             !descendantIds.has(card.id)
           ) {
             own = cards.length;
+            if (card === root.canvasNode) rootIndex = own;
             cards.push(card);
             parents.push(parent);
             depths.push(parent >= 0 ? depths[parent] + 1 : 0);
@@ -51893,24 +52912,81 @@ var {
           for (let index = children.length - 1; index >= 0; index--)
             stack.push({ tree: children[index], parent: own });
         }
-        maps.push({ root: root.canvasNode, cards, parents, depths });
+        const count = cards.length;
+        const left = new Float64Array(count);
+        const right = new Float64Array(count);
+        const top = new Float64Array(count);
+        const bottom = new Float64Array(count);
+        const branchTop = new Float64Array(count);
+        const branchBottom = new Float64Array(count);
+        let mapLeft = Infinity;
+        let mapTop = Infinity;
+        let mapRight = -Infinity;
+        let mapBottom = -Infinity;
+        for (let index = 0; index < count; index++) {
+          const node = cards[index];
+          const l = node.x;
+          const t = node.y;
+          const r = l + node.width;
+          const b = t + node.height;
+          left[index] = l;
+          top[index] = t;
+          right[index] = r;
+          bottom[index] = b;
+          branchTop[index] = t;
+          branchBottom[index] = b;
+        }
+        for (let index = count - 1; index >= 0; index--) {
+          if (left[index] < mapLeft) mapLeft = left[index];
+          if (right[index] > mapRight) mapRight = right[index];
+          if (branchTop[index] < mapTop) mapTop = branchTop[index];
+          if (branchBottom[index] > mapBottom) mapBottom = branchBottom[index];
+          const parent = parents[index];
+          if (parent < 0) continue;
+          if (branchTop[index] < branchTop[parent])
+            branchTop[parent] = branchTop[index];
+          if (branchBottom[index] > branchBottom[parent])
+            branchBottom[parent] = branchBottom[index];
+        }
+        const rootCenterX = rootIndex >= 0
+          ? (left[rootIndex] + right[rootIndex]) / 2
+          : (mapLeft + mapRight) / 2;
+        const isLeftSide = new Uint8Array(count);
+        for (let index = 0; index < count; index++) {
+          isLeftSide[index] = (left[index] + right[index]) / 2 < rootCenterX ? 1 : 0;
+        }
+        maps.push({
+          root: root.canvasNode,
+          cards,
+          parents,
+          depths,
+          rootIndex,
+          left,
+          right,
+          top,
+          bottom,
+          branchTop,
+          branchBottom,
+          isLeftSide,
+          mapLeft,
+          mapTop,
+          mapRight,
+          mapBottom
+        });
       }
       return { descendantIds, maps };
     }
 
     /**
-     * Measure one map for the current frame.
-     *
-     * The map zone is the rectangle spanned by every card of the map - the area
-     * selecting the whole map covers - grown by the padding. Every other topic
-     * owns a branch zone: it starts at the topic's outer edge (left of a
-     * left-side topic, right of a right-side topic), reaches the outer edge of
-     * the map zone, and spans the topic's branch vertically, grown by the
-     * padding. The dragged card is in a zone once it lies entirely beyond the
-     * topic's outer edge and its center is within the zone.
+     * Measure one map for the current frame using the static geometry
+     * precomputed in `begin()`, performing zero TypedArray allocations per frame.
      */
     function measureMap(map, draggedNode, padding) {
-      const { cards, parents, depths } = map;
+      const {
+        cards, depths, rootIndex,
+        left, right, top, bottom,
+        branchTop, branchBottom, isLeftSide
+      } = map;
       const count = cards.length;
       if (count === 0)
         return null;
@@ -51920,103 +52996,60 @@ var {
       const draggedBottom = draggedTop + draggedNode.height;
       const centerX = draggedLeft + draggedNode.width / 2;
       const centerY = draggedTop + draggedNode.height / 2;
-      const left = new Float64Array(count);
-      const right = new Float64Array(count);
-      const top = new Float64Array(count);
-      const bottom = new Float64Array(count);
-      let nodeDistance = Infinity;
-      let onCard = -1;
-      for (let index = 0; index < count; index++) {
-        const node = cards[index];
-        left[index] = node.x;
-        top[index] = node.y;
-        right[index] = node.x + node.width;
-        bottom[index] = node.y + node.height;
-        nodeDistance = Math.min(
-          nodeDistance,
-          Math.hypot(
-            Math.max(left[index] - draggedRight, draggedLeft - right[index], 0),
-            Math.max(top[index] - draggedBottom, draggedTop - bottom[index], 0)
-          )
-        );
-        if (
-          centerX >= left[index] && centerX <= right[index] &&
-          centerY >= top[index] && centerY <= bottom[index]
-        )
-          onCard = index;
-      }
-      // Children follow their parent in preorder, so a reverse pass folds every
-      // branch's vertical extent into its topic.
-      const branchTop = Float64Array.from(top);
-      const branchBottom = Float64Array.from(bottom);
-      let mapLeft = Infinity;
-      let mapTop = Infinity;
-      let mapRight = -Infinity;
-      let mapBottom = -Infinity;
-      for (let index = count - 1; index >= 0; index--) {
-        if (left[index] < mapLeft) mapLeft = left[index];
-        if (right[index] > mapRight) mapRight = right[index];
-        if (branchTop[index] < mapTop) mapTop = branchTop[index];
-        if (branchBottom[index] > mapBottom) mapBottom = branchBottom[index];
-        const parent = parents[index];
-        if (parent < 0) continue;
-        if (branchTop[index] < branchTop[parent])
-          branchTop[parent] = branchTop[index];
-        if (branchBottom[index] > branchBottom[parent])
-          branchBottom[parent] = branchBottom[index];
-      }
-      mapLeft -= padding;
-      mapTop -= padding;
-      mapRight += padding;
-      mapBottom += padding;
+      const mapLeft = map.mapLeft - padding;
+      const mapTop = map.mapTop - padding;
+      const mapRight = map.mapRight + padding;
+      const mapBottom = map.mapBottom + padding;
       const inside =
         centerX >= mapLeft && centerX <= mapRight &&
         centerY >= mapTop && centerY <= mapBottom;
+      if (!inside)
+        return null;
 
-      const rootIndex = cards.indexOf(map.root);
-      const rootCenterX = rootIndex >= 0
-        ? (left[rootIndex] + right[rootIndex]) / 2
-        : (mapLeft + mapRight) / 2;
+      let minDistSq = Infinity;
+      let onCard = -1;
       let zone = -1;
-      let zoneDistance = Infinity;
-      if (inside) {
-        for (let index = 0; index < count; index++) {
-          if (index === rootIndex) continue;
-          const leftSide = (left[index] + right[index]) / 2 < rootCenterX;
-          // The whole dragged card must be past the topic's outer edge: a card
-          // still overlapping the topic's column belongs to the topic inward.
+      let zoneDistSq = Infinity;
+      for (let index = 0; index < count; index++) {
+        const l = left[index];
+        const r = right[index];
+        const t = top[index];
+        const b = bottom[index];
+        const dx = l > draggedRight ? l - draggedRight : (draggedLeft > r ? draggedLeft - r : 0);
+        const dy = t > draggedBottom ? t - draggedBottom : (draggedTop > b ? draggedTop - b : 0);
+        const distSq = dx * dx + dy * dy;
+        if (distSq < minDistSq) minDistSq = distSq;
+        if (centerX >= l && centerX <= r && centerY >= t && centerY <= b)
+          onCard = index;
+        if (index === rootIndex) continue;
+        if (
+          (isLeftSide[index]
+            ? draggedRight > l
+            : draggedLeft < r) ||
+          centerY < branchTop[index] - padding ||
+          centerY > branchBottom[index] + padding
+        )
+          continue;
+        if (zone < 0) {
+          zone = index;
+          zoneDistSq = distSq;
+        } else {
+          const dist = Math.sqrt(distSq);
+          const bestDist = Math.sqrt(zoneDistSq);
           if (
-            (leftSide
-              ? centerX < mapLeft || draggedRight > left[index]
-              : draggedLeft < right[index] || centerX > mapRight) ||
-            centerY < branchTop[index] - padding ||
-            centerY > branchBottom[index] + padding
-          )
-            continue;
-          // Among the zones the card is in, the topic closest to the dragged
-          // card wins; depth only breaks exact ties. Padding lets a deeper
-          // branch's zone reach a neighbouring topic's row, so depth first
-          // would let that deeper branch steal the drop.
-          const distance = Math.hypot(
-            Math.max(left[index] - draggedRight, draggedLeft - right[index], 0),
-            Math.max(top[index] - draggedBottom, draggedTop - bottom[index], 0)
-          );
-          if (
-            zone < 0 ||
-            distance < zoneDistance - 0.0001 ||
-            Math.abs(distance - zoneDistance) <= 0.0001 &&
-              depths[index] > depths[zone]
+            dist < bestDist - 0.0001 ||
+            (Math.abs(dist - bestDist) <= 0.0001 && depths[index] > depths[zone])
           ) {
             zone = index;
-            zoneDistance = distance;
+            zoneDistSq = distSq;
           }
         }
       }
       return {
         root: map.root,
         nodes: cards,
-        nodeDistance,
-        inside,
+        nodeDistance: Math.sqrt(minDistSq),
+        inside: true,
         onCard,
         zone
       };
@@ -52024,20 +53057,19 @@ var {
 
     function chooseAttachmentMap(draggedNode) {
       const padding = dropZonePadding();
-      const maps = dragIndex.maps
-        .map((map) => measureMap(map, draggedNode, padding))
-        .filter((map) => map?.inside);
-      if (maps.length === 0) return null;
-      // Rank by the closest actual card, not by the map's rectangle. A floating
-      // card the cursor is sitting on must win over a large map whose zone
-      // merely contains the cursor; otherwise the preview sticks to the branch
-      // it came from until the whole map is left behind.
-      maps.sort(
-        (a, b) =>
-          a.nodeDistance - b.nodeDistance ||
-          b.nodes.length - a.nodes.length
-      );
-      return maps[0];
+      let best = null;
+      for (let i = 0; i < dragIndex.maps.length; i++) {
+        const candidate = measureMap(dragIndex.maps[i], draggedNode, padding);
+        if (!candidate) continue;
+        if (
+          !best ||
+          candidate.nodeDistance < best.nodeDistance ||
+          (candidate.nodeDistance === best.nodeDistance && candidate.nodes.length > best.nodes.length)
+        ) {
+          best = candidate;
+        }
+      }
+      return best;
     }
 
     /**
@@ -52063,9 +53095,10 @@ var {
       if (activeDraggedNode?.id !== draggedNode.id)
         begin(draggedNode);
 
-      const targetNode = chooseTarget(chooseAttachmentMap(draggedNode));
+      const attachmentMap = chooseAttachmentMap(draggedNode);
+      const targetNode = chooseTarget(attachmentMap);
       const mainRootNode = targetNode
-        ? getRootNode?.(targetNode) || targetNode
+        ? (attachmentMap?.root || getRootNode?.(targetNode) || targetNode)
         : null;
       if (!targetNode) {
         removePreview();
@@ -52074,17 +53107,12 @@ var {
       }
 
       if (previewEdge && previewParent?.id === targetNode.id) {
-        // The target can stay the same while the dragged card crosses to the
-        // other side of it. Rebuild the arrow so it flips sides immediately
-        // instead of holding the side it first attached with.
         const desired = getConnectionSides(draggedNode, mainRootNode);
         const sideHeld =
           previewEdge.from?.side === desired.fromSide &&
           previewEdge.to?.side === desired.toSide;
         if (sideHeld) {
-          for (const origEdge of originalEdgeObjects) {
-            setCanvasEdgeHidden(origEdge, true);
-          }
+          hideOriginalEdgesOnce();
           return {
             state: "preview",
             target: targetNode,
@@ -52119,9 +53147,7 @@ var {
       previewParent = targetNode;
       previewParent?.nodeEl?.addClass?.("tomindmap-reparent-target");
       previewEdge = edge;
-      for (const origEdge of originalEdgeObjects) {
-        setCanvasEdgeHidden(origEdge, true);
-      }
+      hideOriginalEdgesOnce();
       state = "preview";
       return { state, target: targetNode, incomingSide: edge.to?.side || null };
     }
@@ -52531,7 +53557,15 @@ var MindmapActions = (() => {
   	return data;
   }
 
+  function elementHasClass(element, className) {
+  	if (!element) return false;
+  	if (typeof element.hasClass === 'function') return Boolean(element.hasClass(className));
+  	if (typeof element.classList?.contains === 'function') return Boolean(element.classList.contains(className));
+  	return null;
+  }
+
   function setCanvasNodeClass(node, className, enabled) {
+  	const want = Boolean(enabled);
   	const nodeElement = node?.nodeEl;
   	const container = node?.containerEl;
   	const shell =
@@ -52539,33 +53573,79 @@ var MindmapActions = (() => {
   		container?.closest?.('.canvas-node') ||
   		container ||
   		node?.placeholderEl;
-  	for (const element of new Set([nodeElement, container, shell].filter(Boolean))) {
-  		if (typeof element.toggleClass === 'function') {
-  			element.toggleClass(className, enabled);
-  		} else if (typeof element.removeClass === 'function') {
-  			if (enabled) element.addClass(className);
-  			else element.removeClass(className);
-  		} else if (typeof element.classList?.toggle === 'function') {
-  			element.classList.toggle(className, Boolean(enabled));
+  	const elements = [];
+  	if (nodeElement) elements.push(nodeElement);
+  	if (container && container !== nodeElement) elements.push(container);
+  	if (shell && shell !== nodeElement && shell !== container) elements.push(shell);
+  	for (let i = 0; i < elements.length; i++) {
+  		const element = elements[i];
+  		const current = elementHasClass(element, className);
+  		if (current !== want) {
+  			if (typeof element.toggleClass === 'function') {
+  				element.toggleClass(className, want);
+  			} else if (typeof element.removeClass === 'function') {
+  				if (want) element.addClass(className);
+  				else element.removeClass(className);
+  			} else if (typeof element.classList?.toggle === 'function') {
+  				element.classList.toggle(className, want);
+  			}
   		}
   		if (className === 'tomindmap-collapsed-hidden' && element.style) {
-  			element.style.display = enabled ? 'none' : '';
+  			const targetDisplay = want ? 'none' : '';
+  			if (element.style.display !== targetDisplay) {
+  				element.style.display = targetDisplay;
+  			}
   		}
   	}
   }
 
   function setCanvasEdgeHidden(edge, hidden) {
-  	for (const element of [
+  	const want = Boolean(hidden);
+  	const targetDisplay = want ? 'none' : '';
+  	let wasHidden = false;
+  	const candidates = [
   		edge?.lineGroupEl,
   		edge?.lineEndGroupEl,
   		edge?.el,
   		edge?.edgeEl,
   		edge?.labelElement?.containerEl
-  	]) {
-  		if (element?.style) element.style.display = hidden ? 'none' : '';
-  		if (element?.classList) element.classList.toggle('tomindmap-collapsed-hidden', hidden);
-  		if (typeof element?.toggleClass === 'function') element.toggleClass('tomindmap-collapsed-hidden', hidden);
+  	];
+  	for (let i = 0; i < candidates.length; i++) {
+  		const element = candidates[i];
+  		if (!element) continue;
+  		const current = elementHasClass(element, 'tomindmap-collapsed-hidden');
+  		if (current === true || element.style?.display === 'none') wasHidden = true;
+  		if (element.style && element.style.display !== targetDisplay) {
+  			element.style.display = targetDisplay;
+  		}
+  		if (current !== want) {
+  			if (element.classList) element.classList.toggle('tomindmap-collapsed-hidden', want);
+  			if (typeof element.toggleClass === 'function') element.toggleClass('tomindmap-collapsed-hidden', want);
+  		}
   	}
+  	if (!want && wasHidden) {
+  		edge?.render?.();
+  	}
+  }
+
+  function readNodeCollapsedFlag(node, rawCollapsedMap) {
+  	if (!node) return false;
+  	const u = node.unknownData;
+  	if (u && typeof u === 'object') {
+  		if (u.collapsed !== undefined) return u.collapsed === true;
+  		if (node.collapsed !== undefined) return node.collapsed === true;
+  		if (rawCollapsedMap && rawCollapsedMap.has(node.id)) return rawCollapsedMap.get(node.id) === true;
+  		return false;
+  	}
+  	if (node.collapsed !== undefined) return node.collapsed === true;
+  	if (rawCollapsedMap && rawCollapsedMap.has(node.id)) return rawCollapsedMap.get(node.id) === true;
+  	if (typeof node.getData === 'function') {
+  		try {
+  			const d = node.getData();
+  			if (d && typeof d === 'object' && d.collapsed !== undefined) return d.collapsed === true;
+  		} catch (_) {}
+  	}
+  	return false;
   }
 
   /**
@@ -52573,69 +53653,56 @@ var MindmapActions = (() => {
    * layout engine can then omit hidden descendants without changing the saved
    * graph, while exports and the outline still see the complete hierarchy.
    */
-  function syncCollapsedVisibility(canvas) {
+  function syncCollapsedVisibility(canvas, options = {}) {
   	if (!canvas?.nodes) return 0;
-  	const forest = buildForest(canvas, { includeHidden: true });
-  	const hiddenIds = new Set();
-  	const collapsedNodeIds = new Set();
-  	const getData = (node) => {
-  		try {
-  			const d = typeof node.getData === 'function' ? node.getData() || {} : {};
-  			const u = node?.unknownData || {};
-  			let raw = null;
-  			if (u.collapsed === undefined && d.collapsed === undefined && node?.collapsed === undefined && Array.isArray(canvas?.data?.nodes)) {
-  				raw = canvas.data.nodes.find((n) => n && n.id === node.id);
+  	let rawCollapsedMap = null;
+  	if (Array.isArray(canvas?.data?.nodes)) {
+  		for (const raw of canvas.data.nodes) {
+  			if (!raw || typeof raw.id !== 'string') continue;
+  			const val = raw.unknownData?.collapsed !== undefined ? raw.unknownData.collapsed : raw.collapsed;
+  			if (typeof val === 'boolean') {
+  				if (!rawCollapsedMap) rawCollapsedMap = new Map();
+  				rawCollapsedMap.set(raw.id, val);
   			}
-  			const collapsed = u.collapsed !== undefined
-  				? u.collapsed
-  				: (d.collapsed !== undefined
-  					? d.collapsed
-  					: (node?.collapsed !== undefined
-  						? node.collapsed
-  						: (raw?.unknownData?.collapsed !== undefined
-  							? raw.unknownData.collapsed
-  							: raw?.collapsed)));
-  			return { ...(raw?.unknownData || {}), ...u, ...d, collapsed };
-  		} catch (_) {
-  			return node?.unknownData || {};
   		}
-  	};
-  	const stack = [];
-  	for (let index = forest.length - 1; index >= 0; index--) {
-  		stack.push({ treeNode: forest[index], hiddenByAncestor: false });
   	}
-  	while (stack.length > 0) {
-  		const { treeNode, hiddenByAncestor } = stack.pop();
-  		const node = treeNode.canvasNode;
-  		if (!node) continue;
-  		const hasChildren = Array.isArray(treeNode.children) && treeNode.children.length > 0;
-  		const isDirectlyCollapsed = getData(node).collapsed === true;
-  		const collapsed = (hasChildren || isDirectlyCollapsed) && isDirectlyCollapsed;
-  		if (collapsed) {
+  	const collapsedNodeIds = new Set();
+  	for (const node of canvas.nodes.values()) {
+  		if (readNodeCollapsedFlag(node, rawCollapsedMap)) {
   			collapsedNodeIds.add(node.id);
   		}
-  		if (hiddenByAncestor) {
-  			hiddenIds.add(node.id);
+  	}
+  	const hiddenIds = new Set();
+  	if (collapsedNodeIds.size > 0) {
+  		const forest = options.forest || buildForest(canvas, { includeHidden: true });
+  		const stack = [];
+  		for (let index = forest.length - 1; index >= 0; index--) {
+  			stack.push({ treeNode: forest[index], hiddenByAncestor: false });
   		}
-  		const hideChildren = hiddenByAncestor || collapsed;
-  		for (let index = treeNode.children.length - 1; index >= 0; index--) {
-  			stack.push({
-  				treeNode: treeNode.children[index],
-  				hiddenByAncestor: hideChildren
-  			});
+  		while (stack.length > 0) {
+  			const { treeNode, hiddenByAncestor } = stack.pop();
+  			const node = treeNode.canvasNode;
+  			if (!node) continue;
+  			if (hiddenByAncestor) {
+  				hiddenIds.add(node.id);
+  			}
+  			const hideChildren = hiddenByAncestor || collapsedNodeIds.has(node.id);
+  			for (let index = treeNode.children.length - 1; index >= 0; index--) {
+  				stack.push({
+  					treeNode: treeNode.children[index],
+  					hiddenByAncestor: hideChildren
+  				});
+  			}
   		}
   	}
   	for (const node of canvas.nodes.values()) {
-  		if (getData(node).collapsed === true) {
-  			collapsedNodeIds.add(node.id);
-  		}
   		setCanvasNodeClass(node, 'tomindmap-collapsed-node', collapsedNodeIds.has(node.id));
   		setCanvasNodeClass(node, 'tomindmap-collapsed-hidden', hiddenIds.has(node.id));
   	}
   	for (const edge of canvas.edges?.values?.() || []) {
   		const fromId = edge.from?.node?.id || edge.from?.id || edge.fromNode;
   		const toId = edge.to?.node?.id || edge.to?.id || edge.toNode;
-  		setCanvasEdgeHidden(edge, hiddenIds.has(fromId) || hiddenIds.has(toId));
+  		setCanvasEdgeHidden(edge, hiddenIds.size > 0 && (hiddenIds.has(fromId) || hiddenIds.has(toId)));
   	}
   	return hiddenIds.size;
   }
@@ -52741,7 +53808,7 @@ var MindmapActions = (() => {
   		writeCollapsedState(canvas, node, false);
   		expanded += 1;
   	}
-  	if (expanded > 0 && canvas.nodes?.values) syncCollapsedVisibility(canvas);
+  	if (expanded > 0 && canvas.nodes?.values) syncCollapsedVisibility(canvas, { forest });
   	return expanded;
   }
 
@@ -52757,7 +53824,7 @@ var MindmapActions = (() => {
   	writeCollapsedState(canvas, node, nextState);
 
   	if (canvas.nodes?.values) {
-  		syncCollapsedVisibility(canvas);
+  		syncCollapsedVisibility(canvas, { forest });
   	} else if (descFn) {
   		const descendants = descFn(treeNode);
   		for (const item of descendants) {
@@ -53219,26 +54286,27 @@ var {
   const OUTLINE_VIEW_TYPE = "tomindmap-outline";
 
   function canvasNodeFilePath(node) {
-  	const values = [
-  		node?.unknownData?.file,
-  		node?.file,
-  		node?.filePath,
-  		node?.getData?.()?.file
-  	];
-  	for (const value of values) {
-  		if (typeof value === "string" && value.trim()) return value.trim();
-  		if (typeof value?.path === "string" && value.path.trim())
-  			return value.path.trim();
+  	if (!node) return "";
+  	const direct = node.unknownData?.file ?? node.file ?? node.filePath;
+  	if (typeof direct === "string" && direct.trim()) return direct.trim();
+  	if (typeof direct?.path === "string" && direct.path.trim()) return direct.path.trim();
+  	if (direct === undefined && typeof node.text !== "string" && typeof node.getData === "function") {
+  		const dataFile = node.getData()?.file;
+  		if (typeof dataFile === "string" && dataFile.trim()) return dataFile.trim();
+  		if (typeof dataFile?.path === "string" && dataFile.path.trim()) return dataFile.path.trim();
   	}
   	return "";
   }
 
   function canvasNodeUrl(node) {
-  	const values = [node?.unknownData?.url, node?.url, node?.getData?.()?.url];
-  	const value = values.find(
-  		(candidate) => typeof candidate === "string" && candidate.trim()
-  	);
-  	return typeof value === "string" ? value.trim() : "";
+  	if (!node) return "";
+  	const direct = node.unknownData?.url ?? node.url;
+  	if (typeof direct === "string" && direct.trim()) return direct.trim();
+  	if (direct === undefined && typeof node.text !== "string" && typeof node.getData === "function") {
+  		const dataUrl = node.getData()?.url;
+  		if (typeof dataUrl === "string" && dataUrl.trim()) return dataUrl.trim();
+  	}
+  	return "";
   }
 
   function canvasNodeMarkdownText(node) {
@@ -53279,7 +54347,12 @@ var {
   				return { ok: false, reason: "duplicate-node-record" };
   			records.set(record.id, record);
   		}
-  		const forest = buildForest(canvas);
+  		const groupIdSet = new Set();
+  		for (const record of data.nodes) {
+  			if (record.type === "group" || record.label !== undefined)
+  				groupIdSet.add(record.id);
+  		}
+  		const forest = buildForest(canvas, { groupIds: groupIdSet });
   		const nodes = new Map();
   		const collapsibleNodeIds = [];
   		const pending = [...forest].reverse();
@@ -53559,7 +54632,7 @@ var {
   		}
   		for (const group of model.groups)
   			this.renderGroup(group, canvas);
-  		this.applyFilter();
+  		if (this.searchQuery) this.applyFilter();
   		this.updateCollapseButton();
   		if (this.activeNodeId) this.setActiveItem(this.activeNodeId);
   	}
@@ -53573,6 +54646,7 @@ var {
   			const hasChildren = tree.children.length > 0;
   			const isCollapsed = hasChildren && !this.searchQuery &&
   				(this.collapsedNodes.has(nodeId) || (current.isRoot && this.collapsedGroups.has(groupId)));
+  			const title = MarkdownMindMapCodec.topicTitle(canvasNodeMarkdownText(node));
   			const treeItem = current.container.createDiv({
   				cls: `tree-item${isCollapsed ? " is-collapsed" : ""}`,
   				attr: {
@@ -53582,7 +54656,7 @@ var {
   					"aria-selected": "false",
   					"data-outline-kind": "node",
   					"data-outline-id": nodeId,
-  					"data-tomindmap-search-text": MarkdownMindMapCodec.topicTitle(canvasNodeMarkdownText(node))
+  					"data-tomindmap-search-text": title
   				}
   			});
   			this.allTreeItems.set(nodeId, treeItem);
@@ -53591,7 +54665,7 @@ var {
   				cls: "tree-item-icon collapse-icon",
   				attr: {
   					type: "button",
-  					"aria-label": `${isCollapsed ? "Expand" : "Collapse"} ${MarkdownMindMapCodec.topicTitle(canvasNodeMarkdownText(node))}`,
+  					"aria-label": `${isCollapsed ? "Expand" : "Collapse"} ${title}`,
   					"aria-expanded": hasChildren ? String(!isCollapsed) : null,
   					"data-outline-action": "collapse-node",
   					"data-outline-id": nodeId
@@ -53608,13 +54682,13 @@ var {
   			}
   			const select = self.createEl("button", {
   				cls: "tree-item-inner is-clickable tomindmap-outline-item",
-  				text: MarkdownMindMapCodec.topicTitle(canvasNodeMarkdownText(node)),
+  				text: title,
   				attr: {
   					type: "button",
-  					"aria-label": `Select ${MarkdownMindMapCodec.topicTitle(canvasNodeMarkdownText(node))}`,
+  					"aria-label": `Select ${title}`,
   					"data-outline-action": "select-node",
   					"data-outline-id": nodeId,
-  					"data-tomindmap-search-text": MarkdownMindMapCodec.topicTitle(canvasNodeMarkdownText(node))
+  					"data-tomindmap-search-text": title
   				}
   			});
   			select.draggable = Boolean(current.isRoot && groupId == null);
@@ -53803,7 +54877,10 @@ var {
   			const node = this.model.nodes.get(id)?.canvasNode;
   			if (!node) return;
   			menu.addItem((item) => item.setTitle("Copy node link").setIcon("link").onClick(() => {
-  				this.runAsync(() => this.copyNodeLink(node), "copy node link");
+  				void this.copyNodeLink(node).catch((error) => {
+  					console.error("ToMindMap: copy node link failed", error);
+  					new Notice("Could not copy node link");
+  				});
   			}));
   			const tree = this.model.nodes.get(id);
   			if (tree?.parent == null) {
@@ -54020,12 +55097,7 @@ var {
   		label.addEventListener("keydown", onKeydown);
   		label.addEventListener("blur", commit);
   		label.addEventListener("click", stop);
-  		const tracked = () => {
-  			label.removeEventListener("keydown", onKeydown);
-  			label.removeEventListener("blur", commit);
-  			label.removeEventListener("click", stop);
-  		};
-  		this.session.disposers.add(tracked);
+  		this.session.disposers.add(dispose);
   	}
   	showUnavailable(message, canvas = null) {
   		this.activateCanvasSession(canvas);
@@ -55665,6 +56737,10 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 		this.origCanvasMethods = {};
 		this.__canvasProtoPatched = false;
 		this.__origCanvasProtoSetData = null;
+		this._patchedCanvasProto = null;
+		this._ribbonClickCleanups = [];
+		this.collapsedSyncTimers = new WeakMap();
+		this.attrRefreshQueued = new WeakSet();
 		/** Set to true on unload to prevent deferred callbacks from running. */
 		this.unloaded = false;
 		/** Navigation history for back/forward. */
@@ -55896,16 +56972,18 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 				if (!canvas || !this.isMindmapCanvas(canvas)) return false;
 				const node = this.canvasApi.getSelectedNode(canvas);
 				if (!node) return false;
-				const forest = buildForest(canvas);
-				const tree = findTreeForNode(forest, node.id);
+				const query = this.canvasApi.getGraphQuery(canvas);
+				const tree = query.treeNodeOf(node);
 				if (!tree || tree.children.length === 0) return false;
 				if (checking) return true;
 				const next = MindmapActions.toggleSubtreeCollapse(
 					canvas,
-					forest,
+					query.forest,
 					node
 				);
 				this.layoutEngine.layout(canvas, { preserveRootSides: true });
+				this.updateGroupBounds(canvas);
+				if (!next) this.updateNodeTypeAttributes(canvas);
 				canvas.requestSave();
 				this.refreshOutline(canvas);
 				new import_obsidian5.Notice(
@@ -55922,8 +57000,8 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 				if (!canvas || !this.isMindmapCanvas(canvas)) return false;
 				const node = this.canvasApi.getSelectedNode(canvas);
 				if (!node || !nodeIsConvertibleTopic(canvas, node)) return false;
-				const forest = buildForest(canvas);
-				const tree = findTreeForNode(forest, node.id);
+				const query = this.canvasApi.getGraphQuery(canvas);
+				const tree = query.treeNodeOf(node);
 				if (!tree || tree.children.length === 0) return false;
 				if (checking) return true;
 				this.runAsync(() => this.convertTopicToCleanNotes(canvas, node, true), 'convert topic to clean notes');
@@ -56377,14 +57455,17 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 								});
 						});
 					}
-					const forest = buildForest(canvas);
-					const treeNode = findTreeForNode(forest, node.id);
+					const menuQuery = this.canvasApi.getGraphQuery(canvas);
+					const forest = menuQuery.forest;
+					const treeNode = menuQuery.treeNodeOf(node);
 					if (treeNode && treeNode.children.length > 0) {
-						const data =
-							typeof node.getData === 'function'
-								? node.getData()
-								: node.unknownData || {};
-						const isCollapsed = !!data.collapsed;
+						const isCollapsed = Boolean(
+							node.unknownData?.collapsed === true ||
+							node.collapsed === true ||
+							(node.unknownData?.collapsed === undefined &&
+								typeof node.getData === 'function' &&
+								node.getData()?.collapsed === true)
+						);
 						menu.addItem((item) => {
 							item.setTitle(
 								isCollapsed
@@ -56403,9 +57484,13 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 											forest,
 											node
 										);
-									if (this.isMindmapCanvas(canvas))
-										this.layoutEngine.layout(canvas);
+									if (this.isMindmapCanvas(canvas)) {
+										this.layoutEngine.layout(canvas, { preserveRootSides: true });
+										this.updateGroupBounds(canvas);
+										if (!nextState) this.updateNodeTypeAttributes(canvas);
+									}
 									canvas.requestSave();
+									this.refreshOutline(canvas);
 									new import_obsidian5.Notice(
 										nextState
 											? 'Subtree collapsed'
@@ -56813,26 +57898,29 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 		// lands on it as a linked topic instead of a native preview card.
 		if (this.interceptedCanvas && this.isSidebarLeaf(leaf)) return;
 		if (leaf?.view?.getViewType?.() === 'canvas' && !leaf.view.canvas) {
-			for (const delay of [50, 150, 300, 600, 1200]) {
-				setTimeout(() => {
-					if (this.unloaded) return;
-					if (leaf.view?.canvas) {
-						this.onLeafChange(leaf);
-					}
-				}, delay);
-			}
+			let attempts = 0;
+			const waitForCanvas = () => {
+				if (this.unloaded) return;
+				if (leaf.view?.canvas) {
+					this.onLeafChange(leaf);
+					return;
+				}
+				if (++attempts < 8) {
+					this.trackedTimeout(waitForCanvas, attempts * 75);
+				}
+			};
+			this.trackedTimeout(waitForCanvas, 50);
 			return;
 		}
 		let canvas = (leaf?.view?.getViewType?.() === 'canvas' ? leaf.view.canvas : null) || this.canvasApi.getActiveCanvas(leaf) || this.canvasApi.getActiveCanvas();
+		if (canvas && canvas === this.interceptedCanvas) return;
 		if (canvas) {
 			this.patchCanvasPrototype(canvas);
 		}
 		if (canvas && this.isMindmapCanvas(canvas)) {
 			canvas.wrapperEl?.toggleClass?.('tomindmap-mindmap-mode', true);
 			MindmapActions.syncCollapsedVisibility(canvas);
-			this.scheduleCollapsedSync(canvas);
 		}
-		if (canvas && canvas === this.interceptedCanvas) return;
 		const previousCanvas = this.interceptedCanvas;
 		const previousCanvasPath = previousCanvas?.view?.file?.path;
 		const pendingMarkdownWrite = previousCanvasPath
@@ -57034,22 +58122,20 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 			canvas.wrapperEl.removeEventListener('pointerup', onDragEnd);
 		const syncOutlineSelection = () => {
 			this.trackedRaf(() => {
-				this.updateNodeTypeAttributes(canvas);
 				const selected =
 					canvas.selection && canvas.selection.size === 1
 						? canvas.selection.values().next().value
 						: null;
-				for (const node of canvas.nodes.values()) {
-					if (!node.nodeEl) continue;
-					const isLiveNavigationSelection =
-						selected === node &&
-						!node.isEditing &&
-						this.isMindmapCanvas(canvas) &&
-						!getGroupIds(canvas).has(node.id);
-					node.nodeEl.toggleClass(
-						'tomindmap-navigation-selected',
-						isLiveNavigationSelection
-					);
+				this.canvasApi.clearNavigationHighlight?.(canvas);
+				if (
+					selected &&
+					selected.nodeEl &&
+					!selected.isEditing &&
+					this.isMindmapCanvas(canvas) &&
+					!(this.canvasApi.getGraphQuery?.(canvas)?.groupIds || getGroupIds(canvas)).has(selected.id)
+				) {
+					selected.nodeEl.addClass('tomindmap-navigation-selected');
+					this.canvasApi.navigationSelectedNodes?.set(canvas, selected);
 				}
 				for (const leaf2 of this.app.workspace.getLeavesOfType(
 					OUTLINE_VIEW_TYPE
@@ -57280,6 +58366,8 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 		};
 		const onMediaLoad = (event) => {
 			if (!this.isMindmapCanvas(canvas)) return;
+			const quickMarkers = canvas.data?.mindmapMissingMedia;
+			if (canvas.data && (!quickMarkers || Object.keys(quickMarkers).length === 0)) return;
 			const node = findNodeFromEvent(canvas, event);
 			if (!node) return;
 			const data = canvas.getData();
@@ -57397,7 +58485,13 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 		};
 		if (origSetData) {
 			canvas.setData = (...args) => {
-				const result = origSetData(...args);
+				canvas.__tomindmapOwnSetData = true;
+				let result;
+				try {
+					result = origSetData(...args);
+				} finally {
+					canvas.__tomindmapOwnSetData = false;
+				}
 				this.canvasApi.invalidateEdgeIndex();
 				if (this.isMindmapCanvas(canvas)) {
 					canvas.wrapperEl?.toggleClass?.('tomindmap-mindmap-mode', true);
@@ -57409,56 +58503,62 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 				return result;
 			};
 		}
-		if (origRequestFrame) {
-			canvas.requestFrame = () => {
-				origRequestFrame();
-				if (this.isMindmapCanvas(canvas)) {
-					MindmapActions.syncCollapsedVisibility(canvas);
-				}
-			};
-		}
 		this.interceptedCanvas = canvas;
 		canvas.deselectAll = () => {
 			origDeselectAll();
-			for (const node of canvas.nodes.values()) {
-				var _a2;
-				(_a2 = node.nodeEl) == null
-					? void 0
-					: _a2.removeClass('tomindmap-navigation-selected');
-			}
+			this.canvasApi.clearNavigationHighlight?.(canvas);
 		};
 		canvas.selectOnly = (item) => {
 			origSelectOnly(item);
-			for (const node of canvas.nodes.values()) {
-				var _a2;
-				(_a2 = node.nodeEl) == null
-					? void 0
-					: _a2.removeClass('tomindmap-navigation-selected');
-			}
+			this.canvasApi.clearNavigationHighlight?.(canvas);
 			if (
+				item &&
 				this.isMindmapCanvas(canvas) &&
 				'nodeEl' in item &&
-				!getGroupIds(canvas).has(item.id) &&
+				!(this.canvasApi.getGraphQuery?.(canvas)?.groupIds || getGroupIds(canvas)).has(item.id) &&
 				!item.isEditing &&
 				item.nodeEl
 			) {
 				item.nodeEl.addClass('tomindmap-navigation-selected');
+				this.canvasApi.navigationSelectedNodes?.set(canvas, item);
 			}
-			if (!this.navSkipTracking && 'nodeEl' in item) {
+			if (!this.navSkipTracking && item && 'nodeEl' in item) {
 				this.pushNavHistory(item.id);
 			}
 		};
 		canvas.requestSave = (...args) => {
-			this.updateNodeTypeAttributes(canvas);
+			if (!this.attrRefreshQueued.has(canvas)) {
+				this.attrRefreshQueued.add(canvas);
+				this.trackedRaf(() => {
+					this.attrRefreshQueued.delete(canvas);
+					if (this.unloaded || this.interceptedCanvas !== canvas) return;
+					this.updateNodeTypeAttributes(canvas);
+				});
+			}
 			const result = origSave(...args);
 			this.debouncedOutlineRefresh();
 			return result;
 		};
+		let importSyncQueued = false;
 		canvas.importData = (...args) => {
 			const result = origImportData(...args);
 			this.canvasApi.invalidateEdgeIndex();
-			if (this.isMindmapCanvas(canvas)) {
-				MindmapActions.syncCollapsedVisibility(canvas);
+			if (this.isMindmapCanvas(canvas) && !importSyncQueued) {
+				const payload = args[0];
+				const isSinglePreviewEdge =
+					payload &&
+					(!payload.nodes || payload.nodes.length === 0) &&
+					Array.isArray(payload.edges) &&
+					payload.edges.length === 1 &&
+					this.isDraggingMindmap;
+				if (!isSinglePreviewEdge) {
+					importSyncQueued = true;
+					this.trackedRaf(() => {
+						importSyncQueued = false;
+						if (this.unloaded || !this.isMindmapCanvas(canvas)) return;
+						MindmapActions.syncCollapsedVisibility(canvas);
+					});
+				}
 			}
 			return result;
 		};
@@ -57512,9 +58612,11 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 		}
 		if (this.isMindmapCanvas(canvas)) {
 			this.updateNodeTypeAttributes(canvas);
-			const refreshPreviewGeometry = () => {
-				const groupIds = getGroupIds(canvas);
-				for (const node of canvas.nodes.values()) {
+			const refreshPreviewGeometry = (subsetNodes = null) => {
+				const groupIds = this.canvasApi.getGraphQuery?.(canvas)?.groupIds || getGroupIds(canvas);
+				const list = subsetNodes || canvas.nodes.values();
+				for (const node of list) {
+					if (!node || node.nodeEl?.hasClass?.('tomindmap-collapsed-hidden')) continue;
 					if (isTextTopicCard(node, groupIds))
 						this.liveSizing.getPreviewSizer(node);
 				}
@@ -57529,19 +58631,89 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 			refreshCanvasDecorations();
 			if (typeof MutationObserver !== 'undefined' && canvas.wrapperEl) {
 				let previewRefreshQueued = false;
-				const previewObserver = new MutationObserver(() => {
-					if (this.isMindmapCanvas(canvas)) {
-						MindmapActions.syncCollapsedVisibility(canvas);
+				let needsCollapsedSync = false;
+				let needsEdgeSync = false;
+				const dirtyNodeEls = new Set();
+				const previewObserver = new MutationObserver((records) => {
+					if (this.isDraggingMindmap) return;
+					let relevant = false;
+					for (let i = 0; i < records.length; i++) {
+						const record = records[i];
+						const target = record.target;
+						// Ignore CodeMirror typing mutations and text-only edits.
+						if (target?.closest?.('.cm-editor')) continue;
+						const targetCard = target?.closest?.('.canvas-node') || null;
+						const added = record.addedNodes;
+						for (let j = 0; j < added.length; j++) {
+							const el = added[j];
+							if (el.nodeType !== 1) continue;
+							// Ignore our own link preview DOM insertions to avoid feedback loops.
+							if (el.classList?.contains?.('tomindmap-link-preview')) continue;
+							if (el.classList?.contains?.('canvas-node')) {
+								dirtyNodeEls.add(el);
+								needsCollapsedSync = true;
+								relevant = true;
+								continue;
+							}
+							if (targetCard) {
+								dirtyNodeEls.add(targetCard);
+								relevant = true;
+								continue;
+							}
+							const parentCard = el.closest?.('.canvas-node');
+							if (parentCard) {
+								dirtyNodeEls.add(parentCard);
+								relevant = true;
+								continue;
+							}
+							if (
+								el.classList?.contains?.('canvas-edge') ||
+								el.tagName === 'G' ||
+								el.tagName === 'PATH'
+							) {
+								needsEdgeSync = true;
+								needsCollapsedSync = true;
+								relevant = true;
+							} else if (typeof el.querySelectorAll === 'function') {
+								const nestedCards = el.querySelectorAll('.canvas-node');
+								if (nestedCards.length > 0) {
+									for (let k = 0; k < nestedCards.length; k++)
+										dirtyNodeEls.add(nestedCards[k]);
+									needsCollapsedSync = true;
+									relevant = true;
+								}
+							}
+						}
 					}
-					if (previewRefreshQueued) return;
+					if (!relevant || previewRefreshQueued) return;
 					previewRefreshQueued = true;
 					this.trackedRaf(() => {
 						previewRefreshQueued = false;
+						const doCollapse = needsCollapsedSync;
+						const doEdges = needsEdgeSync;
+						const cards = dirtyNodeEls.size > 0 ? Array.from(dirtyNodeEls) : null;
+						needsCollapsedSync = false;
+						needsEdgeSync = false;
+						dirtyNodeEls.clear();
 						if (
 							this.interceptedCanvas !== canvas ||
 							!this.isMindmapCanvas(canvas)
 						) return;
-						refreshCanvasDecorations();
+						if (doCollapse)
+							MindmapActions.syncCollapsedVisibility(canvas);
+						if (cards) {
+							const dirtyNodes = [];
+							for (let i = 0; i < cards.length; i++) {
+								const node = findNodeByElement(canvas, cards[i]);
+								if (node) dirtyNodes.push(node);
+							}
+							if (dirtyNodes.length > 0) {
+								this.updateNodeTypeAttributes(canvas, dirtyNodes);
+								refreshPreviewGeometry(dirtyNodes);
+							}
+						}
+						if (doEdges)
+							this.layoutEngine.updateEdgeSides?.(canvas, { persist: false });
 					});
 				});
 				previewObserver.observe(canvas.wrapperEl, {
@@ -57563,10 +58735,20 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 					return;
 				this.updateNodeTypeAttributes(canvas);
 				refreshPreviewGeometry();
-				const groupIds = getGroupIds(canvas);
-				const topics = Array.from(canvas.nodes.values()).filter(
-					(node) => isTextTopicCard(node, groupIds)
-				);
+				const query = this.canvasApi.getGraphQuery?.(canvas);
+				const groupIds = query?.groupIds || getGroupIds(canvas);
+				const visibleNodes = [];
+				const visibleForest = query?.visibleForest?.() || buildForest(canvas, { includeHidden: false, groupIds });
+				for (const root of visibleForest) {
+					const stack = [root];
+					while (stack.length > 0) {
+						const item = stack.pop();
+						if (item?.canvasNode) visibleNodes.push(item.canvasNode);
+						for (let i = (item?.children?.length || 0) - 1; i >= 0; i--)
+							stack.push(item.children[i]);
+					}
+				}
+				const topics = visibleNodes.filter((node) => isTextTopicCard(node, groupIds));
 				const topicsToResize = needsSizeMigration
 					? topics
 					: topics.filter((node) => pendingResizeIds.has(node.id));
@@ -57578,22 +58760,20 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 					this.updateGroupBounds(canvas);
 				}
 			});
-			for (const delay of [20, 60, 150, 300, 600]) {
-				this.trackedTimeout(() => {
-					if (
-						!this.isMindmapCanvas(canvas) ||
-						(canvas.wrapperEl && !canvas.wrapperEl.isConnected)
-					)
-						return;
-					// Virtualized cards can materialize after the first frame, so keep
-					// their interaction classes current without touching saved geometry.
-					MindmapActions.syncCollapsedVisibility(canvas);
-					this.layoutEngine.updateEdgeSides?.(canvas, { persist: false });
-					this.updateNodeTypeAttributes(canvas);
-					refreshPreviewGeometry();
-					this.ensureRootTopic(canvas);
-				}, delay);
-			}
+			this.trackedTimeout(() => {
+				if (
+					!this.isMindmapCanvas(canvas) ||
+					(canvas.wrapperEl && !canvas.wrapperEl.isConnected)
+				)
+					return;
+				// Virtualized cards can materialize after the first frame; run one
+				// settle pass without repeating work on 5 overlapping timers.
+				MindmapActions.syncCollapsedVisibility(canvas);
+				this.layoutEngine.updateEdgeSides?.(canvas, { persist: false });
+				this.updateNodeTypeAttributes(canvas);
+				refreshPreviewGeometry();
+				this.ensureRootTopic(canvas);
+			}, 150);
 		} else {
 			this.hideOutline();
 		}
@@ -57650,8 +58830,11 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 			node.id
 		);
 		if (expanded === 0) return false;
-		if (this.isMindmapCanvas(canvas))
+		if (this.isMindmapCanvas(canvas)) {
 			this.layoutEngine.layout(canvas, { preserveRootSides: true });
+			this.updateGroupBounds(canvas);
+			this.updateNodeTypeAttributes(canvas);
+		}
 		canvas.requestSave?.();
 		this.refreshOutline(canvas);
 		return true;
@@ -57669,15 +58852,15 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 	 */
 	updateGroupBounds(canvas) {
 		const PADDING = 20;
-		const groupIds = getGroupIds(canvas);
+		const graph = this.canvasApi.getGraphQuery?.(canvas) || null;
+		const groupIds = graph?.groupIds || getGroupIds(canvas);
 		if (groupIds.size === 0) return;
-		const graph = this.canvasApi.getGraphQuery?.(canvas) || {
-			visibleForest: () => buildForest(canvas, { includeHidden: false }),
-			descendantsOf: (root) => this.collectSubtreeNodes(canvas, root).slice(1)
-		};
+		const visibleForest = graph?.visibleForest
+			? graph.visibleForest()
+			: buildForest(canvas, { includeHidden: false, groupIds });
 		const groups = Array.from(groupIds, (id) => canvas.nodes.get(id)).filter(Boolean);
 		const contained = new Map(groups.map((group) => [group.id, new Set()]));
-		for (const root of graph.visibleForest()) {
+		for (const root of visibleForest) {
 			const node = root.canvasNode;
 			const centerX = node.x + node.width / 2;
 			const centerY = node.y + node.height / 2;
@@ -57693,9 +58876,14 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 				) owner = group;
 			}
 			if (!owner) continue;
-			contained.get(owner.id).add(node);
-			for (const descendant of graph.descendantsOf(node))
-				contained.get(owner.id).add(descendant);
+			const bucket = contained.get(owner.id);
+			const stack = [root];
+			while (stack.length > 0) {
+				const item = stack.pop();
+				if (item?.canvasNode) bucket.add(item.canvasNode);
+				for (let i = (item?.children?.length || 0) - 1; i >= 0; i--)
+					stack.push(item.children[i]);
+			}
 		}
 		let changed = false;
 		for (const group of groups) {
@@ -57889,88 +59077,127 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 			if (measurementDocument.fonts?.ready)
 				await Promise.race([measurementDocument.fonts.ready, new Promise((resolve) => setTimeout(resolve, 500))]);
 			const result = new Map();
-			for (const node of nodes) {
+			const CHUNK_SIZE = 40;
+			for (let start = 0; start < nodes.length; start += CHUNK_SIZE) {
 				if (!isCurrent()) return result;
-				let shell = null;
+				const chunk = nodes.slice(start, start + CHUNK_SIZE);
+				const items = [];
 				try {
-					const estimated = this.getAutoNodeSize(node);
-					const targetWidth = Math.max(minWidth, Math.min(maxWidth, Math.max(Number(node.width) || 0, estimated.width)));
-					const initialHeight = String(node.text || '').trim() ? Math.max(1, Number(estimated.floorHeight) || 0) : fallbackHeight;
-					shell = measurementDocument.createElement('div');
-					shell.className = 'canvas-node tomindmap-measurement-node';
-					Object.assign(shell.style, { position: 'relative', display: 'block', width: `${targetWidth}px`, height: 'auto', minHeight: '0', overflow: 'visible' });
-					shell.style.setProperty('--canvas-node-width', `${targetWidth}px`);
-					const content = calibrationContent.cloneNode(false);
-					content.removeAttribute('id');
-					content.removeAttribute('style');
-					content.classList.add('canvas-node-content', 'markdown-embed');
-					Object.assign(content.style, { width: '100%', height: 'auto', minHeight: '0', overflow: 'visible', position: 'relative' });
-					const embedContent = calibrationEmbedContent.cloneNode(false);
-					embedContent.removeAttribute('id');
-					embedContent.removeAttribute('style');
-					embedContent.classList.add('markdown-embed-content');
-					Object.assign(embedContent.style, { height: 'auto', minHeight: '0', overflow: 'visible' });
-					const card = calibrationCard.cloneNode(false);
-					card.removeAttribute('id');
-					card.removeAttribute('style');
-					card.classList.add('markdown-preview-view', 'markdown-rendered');
-					Object.assign(card.style, { height: 'auto', minHeight: '0', overflow: 'visible' });
-					const sizer = calibrationSizer.cloneNode(false);
-					sizer.removeAttribute('id');
-					sizer.removeAttribute('style');
-					sizer.classList.add('markdown-preview-sizer');
-					Object.assign(sizer.style, { boxSizing: 'border-box', height: 'auto', minHeight: '0', overflow: 'visible', padding: 'var(--size-4-1)' });
-					card.appendChild(sizer);
-					embedContent.appendChild(card);
-					content.appendChild(embedContent);
-					shell.appendChild(content);
-					makeInert(shell);
-					host.appendChild(shell);
-					await import_obsidian5.MarkdownRenderer.renderMarkdown(String(node.text || ''), sizer, sourcePath, component);
-					this.liveSizing.applyPreviewGeometry(sizer);
+					for (const node of chunk) {
+						const estimated = this.getAutoNodeSize(node);
+						const targetWidth = Math.max(minWidth, Math.min(maxWidth, Math.max(Number(node.width) || 0, estimated.width)));
+						const shell = measurementDocument.createElement('div');
+						shell.className = 'canvas-node tomindmap-measurement-node';
+						Object.assign(shell.style, { position: 'relative', display: 'block', width: `${targetWidth}px`, height: 'auto', minHeight: '0', overflow: 'visible' });
+						shell.style.setProperty('--canvas-node-width', `${targetWidth}px`);
+						const content = calibrationContent.cloneNode(false);
+						content.removeAttribute('id');
+						content.removeAttribute('style');
+						content.classList.add('canvas-node-content', 'markdown-embed');
+						Object.assign(content.style, { width: '100%', height: 'auto', minHeight: '0', overflow: 'visible', position: 'relative' });
+						const embedContent = calibrationEmbedContent.cloneNode(false);
+						embedContent.removeAttribute('id');
+						embedContent.removeAttribute('style');
+						embedContent.classList.add('markdown-embed-content');
+						Object.assign(embedContent.style, { height: 'auto', minHeight: '0', overflow: 'visible' });
+						const card = calibrationCard.cloneNode(false);
+						card.removeAttribute('id');
+						card.removeAttribute('style');
+						card.classList.add('markdown-preview-view', 'markdown-rendered');
+						Object.assign(card.style, { height: 'auto', minHeight: '0', overflow: 'visible' });
+						const sizer = calibrationSizer.cloneNode(false);
+						sizer.removeAttribute('id');
+						sizer.removeAttribute('style');
+						sizer.classList.add('markdown-preview-sizer');
+						Object.assign(sizer.style, { boxSizing: 'border-box', height: 'auto', minHeight: '0', overflow: 'visible', padding: 'var(--size-4-1)' });
+						card.appendChild(sizer);
+						embedContent.appendChild(card);
+						content.appendChild(embedContent);
+						shell.appendChild(content);
+						makeInert(shell);
+						host.appendChild(shell);
+						items.push({ node, estimated, targetWidth, shell, card, sizer, probed: [], width: targetWidth });
+					}
+					await Promise.all(items.map((item) =>
+						import_obsidian5.MarkdownRenderer.renderMarkdown(String(item.node.text || ''), item.sizer, sourcePath, component)
+					));
+					for (const item of items) this.liveSizing.applyPreviewGeometry(item.sizer);
 					await nextFrame();
-					const probed = [];
-					const probe = (element, declarations) => {
-						probed.push([element, element.getAttribute('style')]);
-						for (const [property, value] of declarations) element.style.setProperty(property, value, 'important');
-					};
-					for (const table of sizer.querySelectorAll('table')) {
-						probe(table, [['width', 'max-content'], ['max-width', 'none'], ['table-layout', 'auto']]);
-						for (const cell of table.querySelectorAll('th, td'))
-							probe(cell, [['max-width', 'none'], ['white-space', 'nowrap'], ['overflow', 'visible'], ['text-overflow', 'clip']]);
+					if (!isCurrent()) return result;
+
+					let anyTable = false;
+					for (const item of items) {
+						const tables = item.sizer.querySelectorAll('table');
+						if (tables.length === 0) continue;
+						anyTable = true;
+						const probe = (element, declarations) => {
+							item.probed.push([element, element.getAttribute('style')]);
+							for (const [property, value] of declarations) element.style.setProperty(property, value, 'important');
+						};
+						for (const table of tables) {
+							probe(table, [['width', 'max-content'], ['max-width', 'none'], ['table-layout', 'auto']]);
+							for (const cell of table.querySelectorAll('th, td'))
+								probe(cell, [['max-width', 'none'], ['white-space', 'nowrap'], ['overflow', 'visible'], ['text-overflow', 'clip']]);
+						}
 					}
-					await nextFrame();
-					let intrinsicWidth = estimated.contentKind === 'text' ? this.liveSizing.measureIntrinsicWidth(sizer) + calibrationChromeWidth : 0;
-					for (const element of [sizer, ...sizer.querySelectorAll('*')]) {
-						const tagName = String(element.tagName || '').toLowerCase();
-						const clientWidth = Number(element.clientWidth || 0);
-						const scrollWidth = Number(element.scrollWidth || 0);
-						if (clientWidth > 0 && scrollWidth > clientWidth + 1) intrinsicWidth = Math.max(intrinsicWidth, targetWidth + scrollWidth - clientWidth);
-						if (/^(?:table|img|video|audio|iframe|embed|object)$/.test(tagName)) intrinsicWidth = Math.max(intrinsicWidth, Number(element.scrollWidth || 0) + Math.max(0, targetWidth - Number(card.clientWidth || 0)), Number(element.offsetWidth || 0) + Math.max(0, targetWidth - Number(card.clientWidth || 0)));
-					}
-					for (const [element, styleText] of probed) {
-						if (styleText === null) element.removeAttribute('style');
-						else element.setAttribute('style', styleText);
-					}
-					let width = estimated.contentKind === 'text' ? Math.min(maxWidth, Math.max(minWidth, estimated.width)) : Math.min(maxWidth, Math.max(minWidth, estimated.width, Math.ceil(intrinsicWidth / 10) * 10 || 0));
-					shell.style.width = `${width}px`;
-					shell.style.setProperty('--canvas-node-width', `${width}px`);
-					for (let pass = 0; pass < 4; pass++) {
+					if (anyTable) {
 						await nextFrame();
-						const overflow = this.liveSizing.measureHorizontalOverflow(card);
-						if (overflow <= 0 || width >= maxWidth) break;
-						const nextWidth = Math.min(maxWidth, width + Math.ceil(overflow));
-						if (nextWidth <= width) break;
-						width = nextWidth;
-						shell.style.width = `${width}px`;
-						shell.style.setProperty('--canvas-node-width', `${width}px`);
+						if (!isCurrent()) return result;
 					}
-					const intrinsicHeight = this.liveSizing.measureIntrinsicHeight(sizer);
-					const oneLineHeight = this.liveSizing.minimumTextHeight(sizer);
-					const height = Math.min(maxHeight, Math.max(oneLineHeight, intrinsicHeight || this.liveSizing.measureContentHeight(sizer) || fallbackHeight) + calibrationChromeHeight);
-					if (isCurrent()) result.set(node.id, { width: Math.round(width), height });
+
+					let activeOverflow = [];
+					for (const item of items) {
+						let intrinsicWidth = item.estimated.contentKind === 'text'
+							? this.liveSizing.measureIntrinsicWidth(item.sizer) + calibrationChromeWidth
+							: 0;
+						for (const element of [item.sizer, ...item.sizer.querySelectorAll('*')]) {
+							const tagName = String(element.tagName || '').toLowerCase();
+							const clientWidth = Number(element.clientWidth || 0);
+							const scrollWidth = Number(element.scrollWidth || 0);
+							if (clientWidth > 0 && scrollWidth > clientWidth + 1)
+								intrinsicWidth = Math.max(intrinsicWidth, item.targetWidth + scrollWidth - clientWidth);
+							if (/^(?:table|img|video|audio|iframe|embed|object)$/.test(tagName))
+								intrinsicWidth = Math.max(
+									intrinsicWidth,
+									Number(element.scrollWidth || 0) + Math.max(0, item.targetWidth - Number(item.card.clientWidth || 0)),
+									Number(element.offsetWidth || 0) + Math.max(0, item.targetWidth - Number(item.card.clientWidth || 0))
+								);
+						}
+						for (const [element, styleText] of item.probed) {
+							if (styleText === null) element.removeAttribute('style');
+							else element.setAttribute('style', styleText);
+						}
+						item.width = item.estimated.contentKind === 'text'
+							? Math.min(maxWidth, Math.max(minWidth, item.estimated.width))
+							: Math.min(maxWidth, Math.max(minWidth, item.estimated.width, Math.ceil(intrinsicWidth / 10) * 10 || 0));
+						item.shell.style.width = `${item.width}px`;
+						item.shell.style.setProperty('--canvas-node-width', `${item.width}px`);
+						activeOverflow.push(item);
+					}
+					for (let pass = 0; pass < 4 && activeOverflow.length > 0; pass++) {
+						await nextFrame();
+						if (!isCurrent()) return result;
+						const nextOverflow = [];
+						for (const item of activeOverflow) {
+							const overflow = this.liveSizing.measureHorizontalOverflow(item.card);
+							if (overflow <= 0 || item.width >= maxWidth) continue;
+							const nextWidth = Math.min(maxWidth, item.width + Math.ceil(overflow));
+							if (nextWidth <= item.width) continue;
+							item.width = nextWidth;
+							item.shell.style.width = `${item.width}px`;
+							item.shell.style.setProperty('--canvas-node-width', `${item.width}px`);
+							nextOverflow.push(item);
+						}
+						activeOverflow = nextOverflow;
+					}
+					for (const item of items) {
+						const intrinsicHeight = this.liveSizing.measureIntrinsicHeight(item.sizer);
+						const oneLineHeight = this.liveSizing.minimumTextHeight(item.sizer);
+						const height = Math.min(maxHeight, Math.max(oneLineHeight, intrinsicHeight || this.liveSizing.measureContentHeight(item.sizer) || fallbackHeight) + calibrationChromeHeight);
+						if (isCurrent()) result.set(item.node.id, { width: Math.round(item.width), height });
+					}
 				} finally {
-					shell?.remove();
+					for (const item of items) item.shell?.remove();
 				}
 			}
 			return result;
@@ -58353,15 +59580,28 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 	async rebuildMarkdownSyncIndex() {
 		this.markdownSyncIndex.clear();
 		if (!this.markdownOwnership?.isValid?.()) return 0;
-		const files = (this.app.vault.getFiles?.() || [])
-			.filter((file) => file instanceof import_obsidian5.TFile && file.extension === 'canvas')
-			.slice(0, 5000);
+		// Only canvas paths recorded in ownership can resolve a verified sync link,
+		// so reading those exact files avoids scanning thousands of unrelated canvases on startup.
+		const ownedPaths = new Set();
+		for (const record of this.markdownOwnership.records || []) {
+			if (record.kind === 'markdown' && record.canvasPath)
+				ownedPaths.add(record.canvasPath);
+		}
+		if (ownedPaths.size === 0) return 0;
+		const files = [];
+		for (const canvasPath of ownedPaths) {
+			const file = this.app.vault.getAbstractFileByPath?.(canvasPath);
+			if (file instanceof import_obsidian5.TFile && file.extension === 'canvas')
+				files.push(file);
+		}
 		let indexed = 0;
 		for (let start = 0; start < files.length; start += 16) {
 			const batch = files.slice(start, start + 16);
 			const results = await Promise.all(batch.map(async (file) => {
 				try {
-					const data = JSON.parse(await this.app.vault.cachedRead(file));
+					const text = await this.app.vault.cachedRead(file);
+					if (typeof text !== 'string' || !text.includes('mindmapMarkdownSync')) return false;
+					const data = JSON.parse(text);
 					const rawLink = data?.mindmapMarkdownSync;
 					if (!rawLink || typeof rawLink !== 'object') return false;
 					const resolved = await resolveMarkdownSyncLink(
@@ -58460,7 +59700,11 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 		const canvasFile = this.app.vault.getAbstractFileByPath(canvasPath);
 		if (!(canvasFile instanceof import_obsidian5.TFile))
 			return { ok: false, reason: LINK_REASON.MISSING_TARGET };
-		const owned = resolvedLink || await this.resolveMarkdownLinkForCanvas(canvas);
+		const owned = resolvedLink?.ok
+			? resolvedLink
+			: (resolvedLink?.file && resolvedLink?.path
+				? { ok: true, link: resolvedLink }
+				: await this.resolveMarkdownLinkForCanvas(canvas));
 		if (!owned?.ok) return owned || { ok: false, reason: LINK_REASON.NO_LINK };
 		const source = owned.link.file;
 		const markdownPath = owned.link.path;
@@ -58903,8 +60147,9 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 			}
 			if (this.settings.autoColor) this.branchColors.applyColors(canvas);
 			this.updateGroupBounds(canvas);
+			const finalGroupIds = this.canvasApi.getGraphQuery?.(canvas)?.groupIds || getGroupIds(canvas);
 			const nodes = Array.from(canvas.nodes.values()).filter(
-				(node) => !getGroupIds(canvas).has(node.id)
+				(node) => !finalGroupIds.has(node.id)
 			);
 			await this.validateMediaLinks(canvas, nodes, false);
 			canvas.requestSave();
@@ -59039,10 +60284,10 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 			if (!upserted.ok) continue;
 			migratedLinks.set(record.canvasPath, issued.link);
 		}
-		const canvasFiles = (this.app.vault.getFiles?.() || []).filter(
-			(file) => file instanceof import_obsidian5.TFile && file.extension === 'canvas'
-		);
-		for (const file of canvasFiles) {
+		if (migratedLinks.size === 0) return;
+		for (const canvasPath of migratedLinks.keys()) {
+			const file = this.app.vault.getAbstractFileByPath?.(canvasPath);
+			if (!(file instanceof import_obsidian5.TFile) || file.extension !== 'canvas') continue;
 			const openCanvas = this.getOpenCanvasByPath(file.path);
 			try {
 				const data = openCanvas
@@ -60541,18 +61786,41 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 			return { ok: false, reason: LINK_REASON.FAILED, error };
 		}
 	}
-	updateNodeTypeAttributes(canvas) {
+	updateNodeTypeAttributes(canvas, targetNodes = null) {
 		if (!canvas || !canvas.nodes) return;
 		const graph = this.canvasApi?.getGraphQuery?.(canvas) || null;
-		for (const node of canvas.nodes.values()) {
+		const setAttrIfChanged = (el, name, value) => {
+			if (el.getAttribute?.(name) !== value) el.setAttribute(name, value);
+		};
+		const removeAttrIfPresent = (el, name) => {
+			if (el.hasAttribute ? el.hasAttribute(name) : el.getAttribute?.(name) !== null)
+				el.removeAttribute(name);
+		};
+		const toggleClassIfChanged = (el, cls, want) => {
+			const has = typeof el.hasClass === 'function'
+				? Boolean(el.hasClass(cls))
+				: (typeof el.classList?.contains === 'function' ? Boolean(el.classList.contains(cls)) : null);
+			if (has === want) return;
+			if (typeof el.toggleClass === 'function') el.toggleClass(cls, want);
+			else el.classList?.toggle(cls, want);
+		};
+		const nodes = targetNodes || canvas.nodes.values();
+		for (const node of nodes) {
 			if (!node || !node.nodeEl) continue;
-			const nodeFilePath = canvasNodeFilePath(node);
-			const nodeUrl = canvasNodeUrl(node);
+			// Skip hidden collapsed descendants; they are decorated when expanded.
+			if (
+				node.nodeEl.hasClass?.('tomindmap-collapsed-hidden') ||
+				node.nodeEl.classList?.contains?.('tomindmap-collapsed-hidden')
+			) continue;
 			const nodeData = canvasNodeUnknownData(node);
+			const nodeFilePath = node.file
+				? (typeof node.file === 'string' ? node.file : node.file.path || '')
+				: (node.unknownData?.file || nodeData.file || node.filePath || '');
+			const nodeUrl = node.url || node.unknownData?.url || nodeData.url || '';
 			const titleOnly = !!nodeData[TOMINMAP_TITLE_ONLY];
 			const type = nodeFilePath
 				? 'file'
-				: node.unknownData?.type === 'group' || node.type === 'group'
+				: node.unknownData?.type === 'group' || nodeData.type === 'group' || node.type === 'group'
 					? 'group'
 					: nodeUrl
 						? 'link'
@@ -60594,71 +61862,30 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 			const isRootTopic =
 				type === 'text' &&
 				(graph?.incomingEdgesOf(node)?.length || 0) === 0;
-			for (const element of new Set([
-				node.nodeEl,
-				shell,
-				controlsOwner
-			])) {
+			const targets = [node.nodeEl];
+			if (shell && shell !== node.nodeEl) targets.push(shell);
+			if (controlsOwner && controlsOwner !== node.nodeEl && controlsOwner !== shell)
+				targets.push(controlsOwner);
+			const cardTitle = titleOnly ? (nodeData[TOMINMAP_CARD_TITLE] || titleOnlyCardTitle(node)) : '';
+			const cardKind = titleOnly ? (nodeData[TOMINMAP_CARD_KIND] || 'note') : '';
+			for (let i = 0; i < targets.length; i++) {
+				const element = targets[i];
 				if (!element || typeof element.setAttribute !== 'function') continue;
-				element.setAttribute('data-node-type', type);
+				setAttrIfChanged(element, 'data-node-type', type);
 				if (titleOnly) {
-					element.setAttribute(
-						'data-tomindmap-card-title',
-						nodeData[TOMINMAP_CARD_TITLE] || titleOnlyCardTitle(node)
-					);
-					element.setAttribute(
-						'data-tomindmap-card-kind',
-						nodeData[TOMINMAP_CARD_KIND] || 'note'
-					);
-					element.setAttribute(
-						'aria-label',
-						`${nodeData[TOMINMAP_CARD_TITLE] || titleOnlyCardTitle(node)} — open linked file`
-					);
+					setAttrIfChanged(element, 'data-tomindmap-card-title', cardTitle);
+					setAttrIfChanged(element, 'data-tomindmap-card-kind', cardKind);
+					setAttrIfChanged(element, 'aria-label', `${cardTitle} — open linked file`);
 				} else {
-					element.removeAttribute('data-tomindmap-card-title');
-					element.removeAttribute('data-tomindmap-card-kind');
-					element.removeAttribute('aria-label');
+					removeAttrIfPresent(element, 'data-tomindmap-card-title');
+					removeAttrIfPresent(element, 'data-tomindmap-card-kind');
+					removeAttrIfPresent(element, 'aria-label');
 				}
-				if (typeof element.toggleClass === 'function') {
-					element.toggleClass(
-						'tomindmap-plain-card',
-						type === 'text'
-					);
-					element.toggleClass(
-						'tomindmap-resizable-content',
-						type !== 'text'
-					);
-					element.toggleClass(ROOT_TOPIC_CLASS, isRootTopic);
-					element.toggleClass(
-						'tomindmap-title-only-card',
-						titleOnly && element === shell
-					);
-					element.toggleClass(
-						'tomindmap-file-card',
-						type === 'file' && element === shell
-					);
-				} else {
-					element.classList?.toggle(
-						'tomindmap-plain-card',
-						type === 'text'
-					);
-					element.classList?.toggle(
-						'tomindmap-resizable-content',
-						type !== 'text'
-					);
-					element.classList?.toggle(
-						ROOT_TOPIC_CLASS,
-						isRootTopic
-					);
-					element.classList?.toggle(
-						'tomindmap-title-only-card',
-						titleOnly && element === shell
-					);
-					element.classList?.toggle(
-						'tomindmap-file-card',
-						type === 'file' && element === shell
-					);
-				}
+				toggleClassIfChanged(element, 'tomindmap-plain-card', type === 'text');
+				toggleClassIfChanged(element, 'tomindmap-resizable-content', type !== 'text');
+				toggleClassIfChanged(element, ROOT_TOPIC_CLASS, isRootTopic);
+				toggleClassIfChanged(element, 'tomindmap-title-only-card', titleOnly && element === shell);
+				toggleClassIfChanged(element, 'tomindmap-file-card', type === 'file' && element === shell);
 			}
 		}
 	}
@@ -60941,6 +62168,7 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 				!!canvasNodeUrl(node) ||
 				hasAsyncRenderableContent(node.text));
 		const setMindmapDragging = (active) => {
+			this.isDraggingMindmap = Boolean(active);
 			if (typeof wrapper.toggleClass === 'function')
 				wrapper.toggleClass('tomindmap-node-dragging', active);
 			else wrapper.classList?.toggle('tomindmap-node-dragging', active);
@@ -60964,9 +62192,13 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 		};
 		const moveSubtreeWithDraggedNode = (node) => {
 			restoreDraggedMove();
-			draggedDescendants = this.collectSubtreeNodes(canvas, node).filter(
-				(candidate) => candidate.id !== node.id
-			);
+			// During live 60fps drag frames, only move visible descendants; hidden
+			// collapsed descendants do not need per-frame DOM/canvas updates.
+			draggedDescendants = typeof this.canvasApi.getVisibleDescendantNodes === 'function'
+				? this.canvasApi.getVisibleDescendantNodes(canvas, node)
+				: this.collectSubtreeNodes(canvas, node).filter(
+					(candidate) => candidate.id !== node.id
+				);
 			if (draggedDescendants.length === 0) return;
 			const original = node.moveTo;
 			draggedMoveTo = {
@@ -60977,7 +62209,8 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 				const dx = position.x - node.x;
 				const dy = position.y - node.y;
 				original.call(node, position);
-				for (const descendant of draggedDescendants) {
+				for (let i = 0; i < draggedDescendants.length; i++) {
+					const descendant = draggedDescendants[i];
 					descendant.moveTo({
 						x: descendant.x + dx,
 						y: descendant.y + dy
@@ -61069,8 +62302,8 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 		);
 
 		const onPointerMove = (event) => {
-			if (!this.isMindmapCanvas(canvas)) return;
 			if (!draggedNode || !dragStartPos) return;
+			if (!this.isMindmapCanvas(canvas)) return;
 			latestPointerPosition = canvas.posFromEvt(event);
 			if (!dragThresholdPassed) {
 				const pointerMoved = dragPointerStart
@@ -61882,12 +63115,12 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 		canvas.requestSave();
 		this.trackedTimeout(() => {
 			if (this.unloaded) return;
-			if (!canvas.nodes.has(node.id)) return;
+			if (!canvas.nodes.has(node.id) || node.isEditing) return;
 			if (this.canvasApi.getActiveCanvas() === canvas) {
 				node.startEditing();
 			} else {
 				this.trackedTimeout(() => {
-					if (this.unloaded) return;
+					if (this.unloaded || node.isEditing) return;
 					if (this.canvasApi.getActiveCanvas() === canvas && canvas.nodes.has(node.id)) {
 						node.startEditing();
 					}
@@ -62475,11 +63708,15 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 	 */
 	decorateLinkTopic(shell, preview) {
 		// Most topics are not links; skip DOM queries for cards never decorated.
-		if (!preview && !shell?.classList?.contains?.('tomindmap-link-topic')) return;
-		// The card lives only in the node container. A node that has not
-		// mounted its container yet is decorated on the next pass instead.
+		const hasLinkClass =
+			Boolean(shell?.classList?.contains?.('tomindmap-link-topic')) ||
+			Boolean(shell?.hasClass?.('tomindmap-link-topic'));
+		if (!preview && !hasLinkClass) return;
+		// The card lives only in the node container. Only hide the native
+		// content once the container exists to host the preview overlay so a
+		// virtualized card never flashes or stalls as a blank box.
 		const host = shell?.querySelector?.('.canvas-node-container') || null;
-		shell?.toggleClass?.('tomindmap-link-topic', !!preview);
+		shell?.toggleClass?.('tomindmap-link-topic', Boolean(preview && host));
 		const cards = Array.from(shell?.querySelectorAll?.('.tomindmap-link-preview') || []);
 		const existing = cards.find((card) => card.parentElement === host) || null;
 		for (const card of cards) if (card !== existing) card.remove();
@@ -63540,14 +64777,14 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 	isMindmapCanvas(canvas) {
 		try {
 			if (!canvas) return false;
+			if (canvas.data && typeof canvas.data === 'object' && typeof canvas.data.mindmap === 'boolean') {
+				return canvas.data.mindmap;
+			}
 			if (typeof canvas.getData === 'function') {
 				const data = canvas.getData();
 				if (data && typeof data === 'object') {
 					if (typeof data.mindmap === 'boolean') return data.mindmap;
 				}
-			}
-			if (canvas.data && typeof canvas.data === 'object' && typeof canvas.data.mindmap === 'boolean') {
-				return canvas.data.mindmap;
 			}
 			return this.settings.defaultMindmapMode;
 		} catch (_) {
@@ -63796,12 +65033,13 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 				this.unloaded ||
 				this.interceptedCanvas !== canvas ||
 				!canvas.nodes?.has?.(node.id) ||
-				canvas.nodes.get(node.id) !== node
+				canvas.nodes.get(node.id) !== node ||
+				node.isEditing
 			)
 				return;
 			node.nodeEl?.removeClass?.('tomindmap-navigation-selected');
 			node.startEditing?.();
-		}, 50);
+		}, 16);
 	}
 	/** Schedule a setTimeout that is automatically cancelled on unload/canvas switch. */
 	trackedTimeout(callback, ms) {
@@ -64012,20 +65250,35 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 		this.__menuPatched = false;
 	}
 
-	scheduleCollapsedSync(canvas, delays = [20, 60, 150, 300, 600, 1200]) {
+	scheduleCollapsedSync(canvas, delays = [60, 250]) {
 		if (!canvas) return;
+		const previous = this.collapsedSyncTimers.get(canvas);
+		if (previous) {
+			if (previous.raf !== null && typeof cancelAnimationFrame === 'function') {
+				cancelAnimationFrame(previous.raf);
+				this.pendingRafs.delete(previous.raf);
+			}
+			for (const timer of previous.timers) {
+				clearTimeout(timer);
+				this.pendingTimers.delete(timer);
+			}
+		}
+		const record = { raf: null, timers: [] };
+		this.collapsedSyncTimers.set(canvas, record);
 		if (typeof requestAnimationFrame !== 'undefined') {
-			requestAnimationFrame(() => {
+			record.raf = this.trackedRaf(() => {
+				record.raf = null;
 				if (this.unloaded || !this.isMindmapCanvas(canvas)) return;
 				MindmapActions.syncCollapsedVisibility(canvas);
 			});
 		}
 		for (const delay of delays) {
-			setTimeout(() => {
+			const timer = this.trackedTimeout(() => {
 				if (this.unloaded || !this.isMindmapCanvas(canvas)) return;
 				if (canvas.wrapperEl && !canvas.wrapperEl.isConnected) return;
 				MindmapActions.syncCollapsedVisibility(canvas);
 			}, delay);
+			record.timers.push(timer);
 		}
 	}
 
@@ -64060,11 +65313,13 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 		}
 		if (!proto || typeof proto.setData !== 'function') return;
 		this.__canvasProtoPatched = true;
+		this._patchedCanvasProto = proto;
 		const self = this;
 		const origProtoSetData = proto.setData;
 		this.__origCanvasProtoSetData = origProtoSetData;
 		proto.setData = function (...args) {
 			const result = origProtoSetData.apply(this, args);
+			if (this.__tomindmapOwnSetData) return result;
 			try {
 				if (self.isMindmapCanvas(this)) {
 					this.wrapperEl?.toggleClass?.('tomindmap-mindmap-mode', true);
@@ -64083,16 +65338,19 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 	unpatchCanvasPrototype() {
 		if (!this.__canvasProtoPatched) return;
 		if (this.__origCanvasProtoSetData) {
-			const leaves = this.app.workspace?.getLeavesOfType?.('canvas') || [];
-			for (const leaf of leaves) {
-				if (leaf.view?.canvas) {
-					const proto = Object.getPrototypeOf(leaf.view.canvas);
-					if (proto && proto.setData === this.__origCanvasProtoSetData) {
-						// already original
-					} else if (proto) {
-						proto.setData = this.__origCanvasProtoSetData;
+			if (this._patchedCanvasProto) {
+				this._patchedCanvasProto.setData = this.__origCanvasProtoSetData;
+				this._patchedCanvasProto = null;
+			} else {
+				const leaves = this.app.workspace?.getLeavesOfType?.('canvas') || [];
+				for (const leaf of leaves) {
+					if (leaf.view?.canvas) {
+						const proto = Object.getPrototypeOf(leaf.view.canvas);
+						if (proto && proto.setData !== this.__origCanvasProtoSetData) {
+							proto.setData = this.__origCanvasProtoSetData;
+						}
+						break;
 					}
-					break;
 				}
 			}
 			this.__origCanvasProtoSetData = null;
@@ -64129,7 +65387,9 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 				}
 			}
 		}
-		if (this.settings.renameCreateCanvas && !restore) {
+		if (restore || !this.settings.renameCreateCanvas) {
+			for (const dispose of this._ribbonClickCleanups.splice(0)) dispose();
+		} else if (this.settings.renameCreateCanvas && !restore) {
 			if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
 				const candidateIcons = document.querySelectorAll(
 					'.side-dock-ribbon-action, .workspace-ribbon .clickable-icon, [aria-label*="canvas" i]'
@@ -64137,14 +65397,21 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 				for (const icon of candidateIcons) {
 					const label = icon.getAttribute?.('aria-label') || '';
 					if (/^(?:create\s+)?new\s+canvas$/i.test(label.trim())) {
+						const originalLabel = label;
 						icon.setAttribute?.('aria-label', 'Create new mind map');
 						if (!icon.__tomindmap_click_hooked) {
 							icon.__tomindmap_click_hooked = true;
-							icon.addEventListener('click', (e) => {
+							const onClick = (e) => {
 								e.preventDefault();
 								e.stopImmediatePropagation();
 								this.runAsync(() => this.createNewMindMap(), 'create new mind map');
-							}, true);
+							};
+							icon.addEventListener('click', onClick, true);
+							this._ribbonClickCleanups.push(() => {
+								icon.removeEventListener('click', onClick, true);
+								icon.__tomindmap_click_hooked = false;
+								icon.setAttribute?.('aria-label', originalLabel);
+							});
 						}
 					}
 				}
@@ -64309,24 +65576,29 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 				this.canvasApi.startEditing(canvas, root);
 			}
 			let focusAttempts = 0;
+			let focusedOnce = false;
 			const focusEditor = () => {
-				if (this.unloaded) return;
+				if (this.unloaded || focusedOnce) return;
 				const iframe = root.contentEl?.querySelector?.('iframe');
 				const container = iframe?.contentDocument || root.contentEl || root.nodeEl;
 				const cmContent = container?.querySelector?.('.cm-content');
 				const editorView = cmContent?.cmView?.view;
 				if (editorView) {
+					focusedOnce = true;
 					editorView.focus();
-					const end = editorView.state?.doc?.length || 0;
-					editorView.dispatch?.({ selection: { anchor: end, head: end } });
+					if (editorView.state?.doc?.length === 0) {
+						editorView.dispatch?.({ selection: { anchor: 0, head: 0 } });
+					}
 					return;
 				}
 				if (cmContent) {
+					focusedOnce = true;
 					cmContent.focus();
 					return;
 				}
 				const anyInput = container?.querySelector?.('textarea, input');
 				if (anyInput) {
+					focusedOnce = true;
 					anyInput.focus();
 					return;
 				}
@@ -64334,14 +65606,10 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 					if (typeof root.startEditing === 'function' && !root.isEditing) {
 						root.startEditing();
 					}
-					setTimeout(focusEditor, 30);
+					this.trackedTimeout(focusEditor, 30);
 				}
 			};
 			focusEditor();
-			setTimeout(focusEditor, 40);
-			setTimeout(focusEditor, 100);
-			setTimeout(focusEditor, 250);
-			setTimeout(focusEditor, 500);
 		};
 		setTimeout(tryFocus, 50);
 

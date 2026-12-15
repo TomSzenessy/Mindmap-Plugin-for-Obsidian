@@ -171,7 +171,7 @@ const modules = [
   {
     name: "canvas-api",
     source: "lib/canvas-api.js",
-    bindings: { named: ["CanvasAPI", "findNodeFromEvent", "genId"] },
+    bindings: { named: ["CanvasAPI", "findNodeFromEvent", "findNodeByElement", "genId"] },
     dependencies: ["tree-model"]
   },
   {

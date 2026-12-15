@@ -296,3 +296,119 @@ test("start editing can be taken over, e.g. by the link editor for link cards", 
   assert.deepEqual(opened, ["topic"]);
   assert.equal(started, false);
 });
+
+test("Tab followed by immediate typing buffers all keystrokes in order and keeps cursor at end", () => {
+  const parent = { id: "parent", isEditing: false };
+  const child = {
+    id: "child",
+    text: "",
+    isEditing: false,
+    startEditing() { this.isEditing = true; },
+    setText(v) { this.text = v; }
+  };
+  const canvas = {
+    nodes: new Map([[parent.id, parent], [child.id, child]]),
+    data: { mindmap: true, nodes: [{ id: "parent", type: "text" }, { id: "child", type: "text" }] }
+  };
+  let selected = parent;
+  let editorView = null;
+  const canvasApi = {
+    getActiveCanvas: () => canvas,
+    getSelectedNode: () => selected,
+    selectAndEdit(_canvas, target) {
+      selected = target;
+      target.startEditing();
+    }
+  };
+  const handler = new KeyboardHandler(
+    { app: {} },
+    canvasApi,
+    { addChild: () => child },
+    {},
+    {},
+    () => false,
+    () => true
+  );
+  handler.finishMutation = () => {};
+  handler.getEditorView = () => editorView;
+
+  // 1. Hit Tab to create child topic while CM6 has not mounted yet.
+  handler.addChild(canvas, parent);
+  assert.equal(selected, child);
+  assert.equal(child.isEditing, true);
+
+  // 2. Type "hel" before CM6 finishes mounting.
+  const keyEvent = (key) => ({
+    key,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+    defaultPrevented: false,
+    isComposing: false,
+    target: { closest: () => null },
+    preventDefault() { this.defaultPrevented = true; },
+    stopImmediatePropagation() {}
+  });
+  for (const ch of ["h", "e", "l"]) {
+    const ev = keyEvent(ch);
+    handler.handleKeydown(canvas, ev);
+    assert.equal(ev.defaultPrevented, true, `should buffer '${ch}' while editor mounts`);
+  }
+
+  // 3. Simulate CM6 mounting with "lo" already arriving natively before flush.
+  let doc = "lo";
+  let anchor = 2;
+  let head = 2;
+  let focused = false;
+  editorView = {
+    state: {
+      get doc() { return { length: doc.length, toString: () => doc }; },
+      get selection() { return { main: { from: anchor, to: head, anchor, head } }; }
+    },
+    dispatch({ changes, selection }) {
+      if (changes) {
+        doc = doc.slice(0, changes.from) + changes.insert + doc.slice(changes.to);
+      }
+      if (selection) {
+        anchor = selection.anchor;
+        head = selection.head ?? selection.anchor;
+      }
+    },
+    focus() { focused = true; }
+  };
+
+  handler.flushPendingEditInput();
+
+  assert.equal(doc, "hello");
+  assert.equal(anchor, 5);
+  assert.equal(head, 5);
+  assert.equal(focused, true);
+  handler.clearPendingEditInput();
+});
+
+test("insertEditorTextWhenReady advances selection past inserted text in one transaction", () => {
+  const { handler, node } = editingHarness();
+  let doc = "";
+  let anchor = 0;
+  let dispatchCount = 0;
+  handler.getEditorView = () => ({
+    state: {
+      get doc() { return { length: doc.length, toString: () => doc }; }
+    },
+    dispatch({ changes, selection }) {
+      dispatchCount++;
+      assert.ok(changes, "transaction must carry changes");
+      assert.ok(selection, "transaction must carry explicit selection");
+      doc = doc.slice(0, changes.from) + changes.insert + doc.slice(changes.to);
+      anchor = selection.anchor;
+    },
+    focus() {}
+  });
+
+  handler.insertEditorTextWhenReady(node, "a");
+
+  assert.equal(dispatchCount, 1);
+  assert.equal(doc, "a");
+  assert.equal(anchor, 1);
+});

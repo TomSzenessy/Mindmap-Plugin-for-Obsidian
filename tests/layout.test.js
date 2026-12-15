@@ -241,7 +241,7 @@ test("keeps sibling topics in the same column even when a branch has 4 or more c
 });
 
 
-test("balances root sides into contiguous circular split preserving branch order", () => {
+test("balances root sides into height-balanced contiguous circular split preserving branch order", () => {
   const engine = new LayoutEngine({ verticalGap: 20 });
   const branches = [
     tree("tall-a", [], 400),
@@ -252,10 +252,8 @@ test("balances root sides into contiguous circular split preserving branch order
   branches.forEach((b, i) => { b.canvasNode.y = i * 50; });
   const root = tree("root", branches);
   const { rightChildren, leftChildren } = engine.balanceRootChildren(root);
-  assert.equal(rightChildren.length, 2);
-  assert.equal(leftChildren.length, 2);
-  assert.deepEqual(rightChildren.map((c) => c.canvasNode.id), ["tall-a", "tall-b"]);
-  assert.deepEqual(leftChildren.map((c) => c.canvasNode.id), ["short-a", "short-b"]);
+  assert.deepEqual(rightChildren.map((c) => c.canvasNode.id), ["tall-a"]);
+  assert.deepEqual(leftChildren.map((c) => c.canvasNode.id), ["tall-b", "short-a", "short-b"]);
 });
 
 test("preserves root branch sides when an edit-triggered relayout requests it", () => {
@@ -313,12 +311,61 @@ test("rebalances the surrounding root branches while keeping a dragged branch on
     { nodeId: "moved-left", direction: "left" }
   );
 
-  assert.equal(rightChildren.length, 2);
-  assert.equal(leftChildren.length, 2);
   assert.ok(leftChildren.includes(branches[3]));
   assert.ok(leftChildren.some((branch) => branch !== branches[3]));
-  assert.deepEqual(rightChildren.map((c) => c.canvasNode.id), ["right-a", "right-b"]);
-  assert.deepEqual(leftChildren.map((c) => c.canvasNode.id), ["right-c", "moved-left"]);
+  assert.deepEqual(rightChildren.map((c) => c.canvasNode.id), ["right-a"]);
+  assert.deepEqual(leftChildren.map((c) => c.canvasNode.id), ["right-b", "right-c", "moved-left"]);
+});
+
+test("treats collapsed branches as single nodes when reflowing and balancing root sides", () => {
+  const engine = new LayoutEngine({ verticalGap: 20, horizontalGap: 80, animate: false });
+  const makeNode = (id, x, y, unknownData = {}) => ({
+    id,
+    x,
+    y,
+    width: 200,
+    height: 60,
+    unknownData,
+    moveTo({ x: nx, y: ny }) { this.x = nx; this.y = ny; },
+    nodeEl: { addClass() {}, removeClass() {} }
+  });
+  const root = makeNode("root", 0, 0);
+  const b1 = makeNode("b1", 300, 0);
+  const b2 = makeNode("b2", 300, 100, { collapsed: true });
+  const b3 = makeNode("b3", -300, 0, { collapsed: true });
+  const b4 = makeNode("b4", -300, 100, { collapsed: true });
+  const nodes = [root, b1, b2, b3, b4];
+  const edges = [
+    ["e1", root, b1],
+    ["e2", root, b2],
+    ["e3", root, b3],
+    ["e4", root, b4]
+  ];
+  // Give b1 6 visible children (tall expanded branch) and give b2 6 hidden
+  // collapsed children (must count as a single 60px node, NOT 6 children).
+  for (let i = 0; i < 6; i++) {
+    const c1 = makeNode(`b1-c${i}`, 600, i * 80);
+    const c2 = makeNode(`b2-c${i}`, 600, i * 80);
+    nodes.push(c1, c2);
+    edges.push([`e-b1-${i}`, b1, c1], [`e-b2-${i}`, b2, c2]);
+  }
+  const edgeMap = new Map(edges.map(([id, from, to]) => [id, { id, from: { node: from, side: "right" }, to: { node: to, side: "left" } }]));
+  const canvas = {
+    nodes: new Map(nodes.map((n) => [n.id, n])),
+    edges: edgeMap,
+    data: { nodes: nodes.map((n) => ({ id: n.id, type: "text", unknownData: n.unknownData })) },
+    requestSave() {},
+    requestFrame() {}
+  };
+
+  engine.layout(canvas, { persist: false, animate: false });
+
+  // Expanded b1 stays alone on the right while the 3 collapsed single-node
+  // branches (b2, b3, b4) balance it on the left.
+  assert.ok(b1.x > root.x, "expanded b1 should stay on right");
+  assert.ok(b2.x < root.x, "collapsed b2 should refloat to left to balance expanded b1");
+  assert.ok(b3.x < root.x, "collapsed b3 should stay on left");
+  assert.ok(b4.x < root.x, "collapsed b4 should stay on left");
 });
 
 test("keeps collapsed subtree colors synchronized through the structural forest", () => {
@@ -794,5 +841,182 @@ test("sequential addition from main node maintains circular ring order (top righ
   assert.deepEqual(res.rightChildren.map((c) => c.canvasNode.id), ["1", "2", "3"]);
   assert.deepEqual(res.leftChildren.map((c) => c.canvasNode.id), ["4", "5"]);
 });
+
+test("single-child chains mixed with multi-child siblings never overlap on left or right", () => {
+  const nodes = new Map();
+  const edges = new Map();
+  const addNode = (id, width, height, x = 0, y = 0) => {
+    const node = {
+      id,
+      x,
+      y,
+      width,
+      height,
+      unknownData: {},
+      moveTo(pos) {
+        this.x = pos.x;
+        this.y = pos.y;
+      }
+    };
+    nodes.set(id, node);
+    return node;
+  };
+  let edgeSeq = 0;
+  const connect = (fromId, toId) => {
+    const id = `e${++edgeSeq}`;
+    edges.set(id, {
+      id,
+      from: { node: nodes.get(fromId), side: "right" },
+      to: { node: nodes.get(toId), side: "left" },
+      render() {}
+    });
+  };
+
+  // Reproduces the exact left-side mixed 1-child chain + multi-child sibling topology
+  // with wide, tall leaf cards that previously collided when 1-child skylines were omitted.
+  addNode("root", 220, 72, 0, 0);
+  addNode("right-anchor", 180, 72, 300, 0);
+  connect("root", "right-anchor");
+
+  addNode("left-branch", 200, 72, -300, 0);
+  connect("root", "left-branch");
+
+  const specs = [
+    ["ident", 140, 60, [["ident-child", 380, 96]]],
+    ["auth1", 180, 60, [
+      ["auth1-a", 280, 96],
+      ["auth1-b", 150, 60, [["auth1-b1", 190, 60]]],
+      ["auth1-c", 140, 60, [["auth1-c1", 140, 60]]],
+      ["auth1-d", 160, 72]
+    ]],
+    ["auth2", 180, 60, [["auth2-child", 360, 96]]],
+    ["autor", 160, 60, [["autor-child", 380, 96]]],
+    ["pw", 170, 72, [
+      ["pw-1", 110, 60, [["pw-1a", 380, 72]]],
+      ["pw-2", 160, 72, [["pw-2a", 410, 96]]],
+      ["pw-3", 140, 72, [["pw-3a", 400, 72]]],
+      ["pw-4", 130, 60, [["pw-4a", 340, 96]]]
+    ]],
+    ["bio", 170, 72, [["bio-1", 170, 60], ["bio-2", 140, 60], ["bio-3", 120, 60]]]
+  ];
+
+  const attach = (parentId, list) => {
+    for (let i = 0; i < list.length; i++) {
+      const [id, w, h, children] = list[i];
+      addNode(id, w, h, -600, i * 80);
+      connect(parentId, id);
+      if (children) attach(id, children);
+    }
+  };
+  attach("left-branch", specs);
+
+  const canvas = {
+    nodes,
+    edges,
+    getData: () => ({ nodes: [], edges: [] }),
+    requestFrame() {},
+    requestSave() {}
+  };
+
+  const engine = new LayoutEngine({ animate: false });
+  engine.layout(canvas, { preserveRootSides: true });
+
+  const list = Array.from(nodes.values());
+  for (let i = 0; i < list.length; i++) {
+    for (let j = i + 1; j < list.length; j++) {
+      const a = list[i];
+      const b = list[j];
+      const ox = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+      const oy = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+      assert.ok(
+        !(ox > 0 && oy > 0),
+        `Expected zero overlap between ${a.id} and ${b.id}, got ox=${ox}, oy=${oy}`
+      );
+    }
+  }
+});
+
+test("randomized multi-depth radial tree with variable card sizes produces zero overlaps", () => {
+  let seed = 133742;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  const nodes = new Map();
+  const edges = new Map();
+  const addNode = (id, width, height, x, y) => {
+    const node = {
+      id,
+      x,
+      y,
+      width,
+      height,
+      unknownData: {},
+      moveTo(pos) {
+        this.x = pos.x;
+        this.y = pos.y;
+      }
+    };
+    nodes.set(id, node);
+    return node;
+  };
+  let edgeSeq = 0;
+  const connect = (fromId, toId) => {
+    const id = `e${++edgeSeq}`;
+    edges.set(id, {
+      id,
+      from: { node: nodes.get(fromId), side: "right" },
+      to: { node: nodes.get(toId), side: "left" },
+      render() {}
+    });
+  };
+
+  addNode("root", 240, 80, 0, 0);
+  const frontier = [{ id: "root", depth: 0 }];
+  let nextId = 1;
+  while (nextId < 200 && frontier.length > 0) {
+    const parent = frontier.shift();
+    const count = parent.depth === 0
+      ? 10
+      : rand() < 0.55
+        ? 1
+        : 2 + Math.floor(rand() * 3);
+    for (let i = 0; i < count && nextId < 200; i++) {
+      const id = `n${nextId++}`;
+      const w = 100 + Math.floor(rand() * 320);
+      const h = 56 + Math.floor(rand() * 88);
+      const x = parent.depth === 0 ? (i < 5 ? 320 : -320) : (rand() < 0.5 ? 600 : -600);
+      addNode(id, w, h, x, i * 60);
+      connect(parent.id, id);
+      if (parent.depth < 5) frontier.push({ id, depth: parent.depth + 1 });
+    }
+  }
+
+  const canvas = {
+    nodes,
+    edges,
+    getData: () => ({ nodes: [], edges: [] }),
+    requestFrame() {},
+    requestSave() {}
+  };
+
+  const engine = new LayoutEngine({ animate: false });
+  engine.layout(canvas);
+
+  const list = Array.from(nodes.values());
+  for (let i = 0; i < list.length; i++) {
+    for (let j = i + 1; j < list.length; j++) {
+      const a = list[i];
+      const b = list[j];
+      const ox = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+      const oy = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+      assert.ok(
+        !(ox > 0 && oy > 0),
+        `Expected zero overlap between ${a.id} and ${b.id}, got ox=${ox}, oy=${oy}`
+      );
+    }
+  }
+});
+
 
 

@@ -86,7 +86,7 @@ var {
 var { renderSvgToPdf } = require("./lib/vector-pdf-bundle.js");
 var ExportMindMapModal = createExportMindMapModal(import_obsidian5.Modal);
 
-var { CanvasAPI, findNodeFromEvent, genId } = require('./lib/canvas-api.js');
+var { CanvasAPI, findNodeFromEvent, findNodeByElement, genId } = require('./lib/canvas-api.js');
 var {
 	LINK_REASON,
 	createSyncId,
@@ -1559,6 +1559,10 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 		this.origCanvasMethods = {};
 		this.__canvasProtoPatched = false;
 		this.__origCanvasProtoSetData = null;
+		this._patchedCanvasProto = null;
+		this._ribbonClickCleanups = [];
+		this.collapsedSyncTimers = new WeakMap();
+		this.attrRefreshQueued = new WeakSet();
 		/** Set to true on unload to prevent deferred callbacks from running. */
 		this.unloaded = false;
 		/** Navigation history for back/forward. */
@@ -1790,16 +1794,18 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 				if (!canvas || !this.isMindmapCanvas(canvas)) return false;
 				const node = this.canvasApi.getSelectedNode(canvas);
 				if (!node) return false;
-				const forest = buildForest(canvas);
-				const tree = findTreeForNode(forest, node.id);
+				const query = this.canvasApi.getGraphQuery(canvas);
+				const tree = query.treeNodeOf(node);
 				if (!tree || tree.children.length === 0) return false;
 				if (checking) return true;
 				const next = MindmapActions.toggleSubtreeCollapse(
 					canvas,
-					forest,
+					query.forest,
 					node
 				);
 				this.layoutEngine.layout(canvas, { preserveRootSides: true });
+				this.updateGroupBounds(canvas);
+				if (!next) this.updateNodeTypeAttributes(canvas);
 				canvas.requestSave();
 				this.refreshOutline(canvas);
 				new import_obsidian5.Notice(
@@ -1816,8 +1822,8 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 				if (!canvas || !this.isMindmapCanvas(canvas)) return false;
 				const node = this.canvasApi.getSelectedNode(canvas);
 				if (!node || !nodeIsConvertibleTopic(canvas, node)) return false;
-				const forest = buildForest(canvas);
-				const tree = findTreeForNode(forest, node.id);
+				const query = this.canvasApi.getGraphQuery(canvas);
+				const tree = query.treeNodeOf(node);
 				if (!tree || tree.children.length === 0) return false;
 				if (checking) return true;
 				this.runAsync(() => this.convertTopicToCleanNotes(canvas, node, true), 'convert topic to clean notes');
@@ -2271,14 +2277,17 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 								});
 						});
 					}
-					const forest = buildForest(canvas);
-					const treeNode = findTreeForNode(forest, node.id);
+					const menuQuery = this.canvasApi.getGraphQuery(canvas);
+					const forest = menuQuery.forest;
+					const treeNode = menuQuery.treeNodeOf(node);
 					if (treeNode && treeNode.children.length > 0) {
-						const data =
-							typeof node.getData === 'function'
-								? node.getData()
-								: node.unknownData || {};
-						const isCollapsed = !!data.collapsed;
+						const isCollapsed = Boolean(
+							node.unknownData?.collapsed === true ||
+							node.collapsed === true ||
+							(node.unknownData?.collapsed === undefined &&
+								typeof node.getData === 'function' &&
+								node.getData()?.collapsed === true)
+						);
 						menu.addItem((item) => {
 							item.setTitle(
 								isCollapsed
@@ -2297,9 +2306,13 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 											forest,
 											node
 										);
-									if (this.isMindmapCanvas(canvas))
-										this.layoutEngine.layout(canvas);
+									if (this.isMindmapCanvas(canvas)) {
+										this.layoutEngine.layout(canvas, { preserveRootSides: true });
+										this.updateGroupBounds(canvas);
+										if (!nextState) this.updateNodeTypeAttributes(canvas);
+									}
 									canvas.requestSave();
+									this.refreshOutline(canvas);
 									new import_obsidian5.Notice(
 										nextState
 											? 'Subtree collapsed'
@@ -2707,26 +2720,29 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 		// lands on it as a linked topic instead of a native preview card.
 		if (this.interceptedCanvas && this.isSidebarLeaf(leaf)) return;
 		if (leaf?.view?.getViewType?.() === 'canvas' && !leaf.view.canvas) {
-			for (const delay of [50, 150, 300, 600, 1200]) {
-				setTimeout(() => {
-					if (this.unloaded) return;
-					if (leaf.view?.canvas) {
-						this.onLeafChange(leaf);
-					}
-				}, delay);
-			}
+			let attempts = 0;
+			const waitForCanvas = () => {
+				if (this.unloaded) return;
+				if (leaf.view?.canvas) {
+					this.onLeafChange(leaf);
+					return;
+				}
+				if (++attempts < 8) {
+					this.trackedTimeout(waitForCanvas, attempts * 75);
+				}
+			};
+			this.trackedTimeout(waitForCanvas, 50);
 			return;
 		}
 		let canvas = (leaf?.view?.getViewType?.() === 'canvas' ? leaf.view.canvas : null) || this.canvasApi.getActiveCanvas(leaf) || this.canvasApi.getActiveCanvas();
+		if (canvas && canvas === this.interceptedCanvas) return;
 		if (canvas) {
 			this.patchCanvasPrototype(canvas);
 		}
 		if (canvas && this.isMindmapCanvas(canvas)) {
 			canvas.wrapperEl?.toggleClass?.('tomindmap-mindmap-mode', true);
 			MindmapActions.syncCollapsedVisibility(canvas);
-			this.scheduleCollapsedSync(canvas);
 		}
-		if (canvas && canvas === this.interceptedCanvas) return;
 		const previousCanvas = this.interceptedCanvas;
 		const previousCanvasPath = previousCanvas?.view?.file?.path;
 		const pendingMarkdownWrite = previousCanvasPath
@@ -2928,22 +2944,20 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 			canvas.wrapperEl.removeEventListener('pointerup', onDragEnd);
 		const syncOutlineSelection = () => {
 			this.trackedRaf(() => {
-				this.updateNodeTypeAttributes(canvas);
 				const selected =
 					canvas.selection && canvas.selection.size === 1
 						? canvas.selection.values().next().value
 						: null;
-				for (const node of canvas.nodes.values()) {
-					if (!node.nodeEl) continue;
-					const isLiveNavigationSelection =
-						selected === node &&
-						!node.isEditing &&
-						this.isMindmapCanvas(canvas) &&
-						!getGroupIds(canvas).has(node.id);
-					node.nodeEl.toggleClass(
-						'tomindmap-navigation-selected',
-						isLiveNavigationSelection
-					);
+				this.canvasApi.clearNavigationHighlight?.(canvas);
+				if (
+					selected &&
+					selected.nodeEl &&
+					!selected.isEditing &&
+					this.isMindmapCanvas(canvas) &&
+					!(this.canvasApi.getGraphQuery?.(canvas)?.groupIds || getGroupIds(canvas)).has(selected.id)
+				) {
+					selected.nodeEl.addClass('tomindmap-navigation-selected');
+					this.canvasApi.navigationSelectedNodes?.set(canvas, selected);
 				}
 				for (const leaf2 of this.app.workspace.getLeavesOfType(
 					OUTLINE_VIEW_TYPE
@@ -3174,6 +3188,8 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 		};
 		const onMediaLoad = (event) => {
 			if (!this.isMindmapCanvas(canvas)) return;
+			const quickMarkers = canvas.data?.mindmapMissingMedia;
+			if (canvas.data && (!quickMarkers || Object.keys(quickMarkers).length === 0)) return;
 			const node = findNodeFromEvent(canvas, event);
 			if (!node) return;
 			const data = canvas.getData();
@@ -3291,7 +3307,13 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 		};
 		if (origSetData) {
 			canvas.setData = (...args) => {
-				const result = origSetData(...args);
+				canvas.__tomindmapOwnSetData = true;
+				let result;
+				try {
+					result = origSetData(...args);
+				} finally {
+					canvas.__tomindmapOwnSetData = false;
+				}
 				this.canvasApi.invalidateEdgeIndex();
 				if (this.isMindmapCanvas(canvas)) {
 					canvas.wrapperEl?.toggleClass?.('tomindmap-mindmap-mode', true);
@@ -3303,56 +3325,62 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 				return result;
 			};
 		}
-		if (origRequestFrame) {
-			canvas.requestFrame = () => {
-				origRequestFrame();
-				if (this.isMindmapCanvas(canvas)) {
-					MindmapActions.syncCollapsedVisibility(canvas);
-				}
-			};
-		}
 		this.interceptedCanvas = canvas;
 		canvas.deselectAll = () => {
 			origDeselectAll();
-			for (const node of canvas.nodes.values()) {
-				var _a2;
-				(_a2 = node.nodeEl) == null
-					? void 0
-					: _a2.removeClass('tomindmap-navigation-selected');
-			}
+			this.canvasApi.clearNavigationHighlight?.(canvas);
 		};
 		canvas.selectOnly = (item) => {
 			origSelectOnly(item);
-			for (const node of canvas.nodes.values()) {
-				var _a2;
-				(_a2 = node.nodeEl) == null
-					? void 0
-					: _a2.removeClass('tomindmap-navigation-selected');
-			}
+			this.canvasApi.clearNavigationHighlight?.(canvas);
 			if (
+				item &&
 				this.isMindmapCanvas(canvas) &&
 				'nodeEl' in item &&
-				!getGroupIds(canvas).has(item.id) &&
+				!(this.canvasApi.getGraphQuery?.(canvas)?.groupIds || getGroupIds(canvas)).has(item.id) &&
 				!item.isEditing &&
 				item.nodeEl
 			) {
 				item.nodeEl.addClass('tomindmap-navigation-selected');
+				this.canvasApi.navigationSelectedNodes?.set(canvas, item);
 			}
-			if (!this.navSkipTracking && 'nodeEl' in item) {
+			if (!this.navSkipTracking && item && 'nodeEl' in item) {
 				this.pushNavHistory(item.id);
 			}
 		};
 		canvas.requestSave = (...args) => {
-			this.updateNodeTypeAttributes(canvas);
+			if (!this.attrRefreshQueued.has(canvas)) {
+				this.attrRefreshQueued.add(canvas);
+				this.trackedRaf(() => {
+					this.attrRefreshQueued.delete(canvas);
+					if (this.unloaded || this.interceptedCanvas !== canvas) return;
+					this.updateNodeTypeAttributes(canvas);
+				});
+			}
 			const result = origSave(...args);
 			this.debouncedOutlineRefresh();
 			return result;
 		};
+		let importSyncQueued = false;
 		canvas.importData = (...args) => {
 			const result = origImportData(...args);
 			this.canvasApi.invalidateEdgeIndex();
-			if (this.isMindmapCanvas(canvas)) {
-				MindmapActions.syncCollapsedVisibility(canvas);
+			if (this.isMindmapCanvas(canvas) && !importSyncQueued) {
+				const payload = args[0];
+				const isSinglePreviewEdge =
+					payload &&
+					(!payload.nodes || payload.nodes.length === 0) &&
+					Array.isArray(payload.edges) &&
+					payload.edges.length === 1 &&
+					this.isDraggingMindmap;
+				if (!isSinglePreviewEdge) {
+					importSyncQueued = true;
+					this.trackedRaf(() => {
+						importSyncQueued = false;
+						if (this.unloaded || !this.isMindmapCanvas(canvas)) return;
+						MindmapActions.syncCollapsedVisibility(canvas);
+					});
+				}
 			}
 			return result;
 		};
@@ -3406,9 +3434,11 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 		}
 		if (this.isMindmapCanvas(canvas)) {
 			this.updateNodeTypeAttributes(canvas);
-			const refreshPreviewGeometry = () => {
-				const groupIds = getGroupIds(canvas);
-				for (const node of canvas.nodes.values()) {
+			const refreshPreviewGeometry = (subsetNodes = null) => {
+				const groupIds = this.canvasApi.getGraphQuery?.(canvas)?.groupIds || getGroupIds(canvas);
+				const list = subsetNodes || canvas.nodes.values();
+				for (const node of list) {
+					if (!node || node.nodeEl?.hasClass?.('tomindmap-collapsed-hidden')) continue;
 					if (isTextTopicCard(node, groupIds))
 						this.liveSizing.getPreviewSizer(node);
 				}
@@ -3423,19 +3453,89 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 			refreshCanvasDecorations();
 			if (typeof MutationObserver !== 'undefined' && canvas.wrapperEl) {
 				let previewRefreshQueued = false;
-				const previewObserver = new MutationObserver(() => {
-					if (this.isMindmapCanvas(canvas)) {
-						MindmapActions.syncCollapsedVisibility(canvas);
+				let needsCollapsedSync = false;
+				let needsEdgeSync = false;
+				const dirtyNodeEls = new Set();
+				const previewObserver = new MutationObserver((records) => {
+					if (this.isDraggingMindmap) return;
+					let relevant = false;
+					for (let i = 0; i < records.length; i++) {
+						const record = records[i];
+						const target = record.target;
+						// Ignore CodeMirror typing mutations and text-only edits.
+						if (target?.closest?.('.cm-editor')) continue;
+						const targetCard = target?.closest?.('.canvas-node') || null;
+						const added = record.addedNodes;
+						for (let j = 0; j < added.length; j++) {
+							const el = added[j];
+							if (el.nodeType !== 1) continue;
+							// Ignore our own link preview DOM insertions to avoid feedback loops.
+							if (el.classList?.contains?.('tomindmap-link-preview')) continue;
+							if (el.classList?.contains?.('canvas-node')) {
+								dirtyNodeEls.add(el);
+								needsCollapsedSync = true;
+								relevant = true;
+								continue;
+							}
+							if (targetCard) {
+								dirtyNodeEls.add(targetCard);
+								relevant = true;
+								continue;
+							}
+							const parentCard = el.closest?.('.canvas-node');
+							if (parentCard) {
+								dirtyNodeEls.add(parentCard);
+								relevant = true;
+								continue;
+							}
+							if (
+								el.classList?.contains?.('canvas-edge') ||
+								el.tagName === 'G' ||
+								el.tagName === 'PATH'
+							) {
+								needsEdgeSync = true;
+								needsCollapsedSync = true;
+								relevant = true;
+							} else if (typeof el.querySelectorAll === 'function') {
+								const nestedCards = el.querySelectorAll('.canvas-node');
+								if (nestedCards.length > 0) {
+									for (let k = 0; k < nestedCards.length; k++)
+										dirtyNodeEls.add(nestedCards[k]);
+									needsCollapsedSync = true;
+									relevant = true;
+								}
+							}
+						}
 					}
-					if (previewRefreshQueued) return;
+					if (!relevant || previewRefreshQueued) return;
 					previewRefreshQueued = true;
 					this.trackedRaf(() => {
 						previewRefreshQueued = false;
+						const doCollapse = needsCollapsedSync;
+						const doEdges = needsEdgeSync;
+						const cards = dirtyNodeEls.size > 0 ? Array.from(dirtyNodeEls) : null;
+						needsCollapsedSync = false;
+						needsEdgeSync = false;
+						dirtyNodeEls.clear();
 						if (
 							this.interceptedCanvas !== canvas ||
 							!this.isMindmapCanvas(canvas)
 						) return;
-						refreshCanvasDecorations();
+						if (doCollapse)
+							MindmapActions.syncCollapsedVisibility(canvas);
+						if (cards) {
+							const dirtyNodes = [];
+							for (let i = 0; i < cards.length; i++) {
+								const node = findNodeByElement(canvas, cards[i]);
+								if (node) dirtyNodes.push(node);
+							}
+							if (dirtyNodes.length > 0) {
+								this.updateNodeTypeAttributes(canvas, dirtyNodes);
+								refreshPreviewGeometry(dirtyNodes);
+							}
+						}
+						if (doEdges)
+							this.layoutEngine.updateEdgeSides?.(canvas, { persist: false });
 					});
 				});
 				previewObserver.observe(canvas.wrapperEl, {
@@ -3457,10 +3557,20 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 					return;
 				this.updateNodeTypeAttributes(canvas);
 				refreshPreviewGeometry();
-				const groupIds = getGroupIds(canvas);
-				const topics = Array.from(canvas.nodes.values()).filter(
-					(node) => isTextTopicCard(node, groupIds)
-				);
+				const query = this.canvasApi.getGraphQuery?.(canvas);
+				const groupIds = query?.groupIds || getGroupIds(canvas);
+				const visibleNodes = [];
+				const visibleForest = query?.visibleForest?.() || buildForest(canvas, { includeHidden: false, groupIds });
+				for (const root of visibleForest) {
+					const stack = [root];
+					while (stack.length > 0) {
+						const item = stack.pop();
+						if (item?.canvasNode) visibleNodes.push(item.canvasNode);
+						for (let i = (item?.children?.length || 0) - 1; i >= 0; i--)
+							stack.push(item.children[i]);
+					}
+				}
+				const topics = visibleNodes.filter((node) => isTextTopicCard(node, groupIds));
 				const topicsToResize = needsSizeMigration
 					? topics
 					: topics.filter((node) => pendingResizeIds.has(node.id));
@@ -3472,22 +3582,20 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 					this.updateGroupBounds(canvas);
 				}
 			});
-			for (const delay of [20, 60, 150, 300, 600]) {
-				this.trackedTimeout(() => {
-					if (
-						!this.isMindmapCanvas(canvas) ||
-						(canvas.wrapperEl && !canvas.wrapperEl.isConnected)
-					)
-						return;
-					// Virtualized cards can materialize after the first frame, so keep
-					// their interaction classes current without touching saved geometry.
-					MindmapActions.syncCollapsedVisibility(canvas);
-					this.layoutEngine.updateEdgeSides?.(canvas, { persist: false });
-					this.updateNodeTypeAttributes(canvas);
-					refreshPreviewGeometry();
-					this.ensureRootTopic(canvas);
-				}, delay);
-			}
+			this.trackedTimeout(() => {
+				if (
+					!this.isMindmapCanvas(canvas) ||
+					(canvas.wrapperEl && !canvas.wrapperEl.isConnected)
+				)
+					return;
+				// Virtualized cards can materialize after the first frame; run one
+				// settle pass without repeating work on 5 overlapping timers.
+				MindmapActions.syncCollapsedVisibility(canvas);
+				this.layoutEngine.updateEdgeSides?.(canvas, { persist: false });
+				this.updateNodeTypeAttributes(canvas);
+				refreshPreviewGeometry();
+				this.ensureRootTopic(canvas);
+			}, 150);
 		} else {
 			this.hideOutline();
 		}
@@ -3544,8 +3652,11 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 			node.id
 		);
 		if (expanded === 0) return false;
-		if (this.isMindmapCanvas(canvas))
+		if (this.isMindmapCanvas(canvas)) {
 			this.layoutEngine.layout(canvas, { preserveRootSides: true });
+			this.updateGroupBounds(canvas);
+			this.updateNodeTypeAttributes(canvas);
+		}
 		canvas.requestSave?.();
 		this.refreshOutline(canvas);
 		return true;
@@ -3563,15 +3674,15 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 	 */
 	updateGroupBounds(canvas) {
 		const PADDING = 20;
-		const groupIds = getGroupIds(canvas);
+		const graph = this.canvasApi.getGraphQuery?.(canvas) || null;
+		const groupIds = graph?.groupIds || getGroupIds(canvas);
 		if (groupIds.size === 0) return;
-		const graph = this.canvasApi.getGraphQuery?.(canvas) || {
-			visibleForest: () => buildForest(canvas, { includeHidden: false }),
-			descendantsOf: (root) => this.collectSubtreeNodes(canvas, root).slice(1)
-		};
+		const visibleForest = graph?.visibleForest
+			? graph.visibleForest()
+			: buildForest(canvas, { includeHidden: false, groupIds });
 		const groups = Array.from(groupIds, (id) => canvas.nodes.get(id)).filter(Boolean);
 		const contained = new Map(groups.map((group) => [group.id, new Set()]));
-		for (const root of graph.visibleForest()) {
+		for (const root of visibleForest) {
 			const node = root.canvasNode;
 			const centerX = node.x + node.width / 2;
 			const centerY = node.y + node.height / 2;
@@ -3587,9 +3698,14 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 				) owner = group;
 			}
 			if (!owner) continue;
-			contained.get(owner.id).add(node);
-			for (const descendant of graph.descendantsOf(node))
-				contained.get(owner.id).add(descendant);
+			const bucket = contained.get(owner.id);
+			const stack = [root];
+			while (stack.length > 0) {
+				const item = stack.pop();
+				if (item?.canvasNode) bucket.add(item.canvasNode);
+				for (let i = (item?.children?.length || 0) - 1; i >= 0; i--)
+					stack.push(item.children[i]);
+			}
 		}
 		let changed = false;
 		for (const group of groups) {
@@ -3783,88 +3899,127 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 			if (measurementDocument.fonts?.ready)
 				await Promise.race([measurementDocument.fonts.ready, new Promise((resolve) => setTimeout(resolve, 500))]);
 			const result = new Map();
-			for (const node of nodes) {
+			const CHUNK_SIZE = 40;
+			for (let start = 0; start < nodes.length; start += CHUNK_SIZE) {
 				if (!isCurrent()) return result;
-				let shell = null;
+				const chunk = nodes.slice(start, start + CHUNK_SIZE);
+				const items = [];
 				try {
-					const estimated = this.getAutoNodeSize(node);
-					const targetWidth = Math.max(minWidth, Math.min(maxWidth, Math.max(Number(node.width) || 0, estimated.width)));
-					const initialHeight = String(node.text || '').trim() ? Math.max(1, Number(estimated.floorHeight) || 0) : fallbackHeight;
-					shell = measurementDocument.createElement('div');
-					shell.className = 'canvas-node tomindmap-measurement-node';
-					Object.assign(shell.style, { position: 'relative', display: 'block', width: `${targetWidth}px`, height: 'auto', minHeight: '0', overflow: 'visible' });
-					shell.style.setProperty('--canvas-node-width', `${targetWidth}px`);
-					const content = calibrationContent.cloneNode(false);
-					content.removeAttribute('id');
-					content.removeAttribute('style');
-					content.classList.add('canvas-node-content', 'markdown-embed');
-					Object.assign(content.style, { width: '100%', height: 'auto', minHeight: '0', overflow: 'visible', position: 'relative' });
-					const embedContent = calibrationEmbedContent.cloneNode(false);
-					embedContent.removeAttribute('id');
-					embedContent.removeAttribute('style');
-					embedContent.classList.add('markdown-embed-content');
-					Object.assign(embedContent.style, { height: 'auto', minHeight: '0', overflow: 'visible' });
-					const card = calibrationCard.cloneNode(false);
-					card.removeAttribute('id');
-					card.removeAttribute('style');
-					card.classList.add('markdown-preview-view', 'markdown-rendered');
-					Object.assign(card.style, { height: 'auto', minHeight: '0', overflow: 'visible' });
-					const sizer = calibrationSizer.cloneNode(false);
-					sizer.removeAttribute('id');
-					sizer.removeAttribute('style');
-					sizer.classList.add('markdown-preview-sizer');
-					Object.assign(sizer.style, { boxSizing: 'border-box', height: 'auto', minHeight: '0', overflow: 'visible', padding: 'var(--size-4-1)' });
-					card.appendChild(sizer);
-					embedContent.appendChild(card);
-					content.appendChild(embedContent);
-					shell.appendChild(content);
-					makeInert(shell);
-					host.appendChild(shell);
-					await import_obsidian5.MarkdownRenderer.renderMarkdown(String(node.text || ''), sizer, sourcePath, component);
-					this.liveSizing.applyPreviewGeometry(sizer);
+					for (const node of chunk) {
+						const estimated = this.getAutoNodeSize(node);
+						const targetWidth = Math.max(minWidth, Math.min(maxWidth, Math.max(Number(node.width) || 0, estimated.width)));
+						const shell = measurementDocument.createElement('div');
+						shell.className = 'canvas-node tomindmap-measurement-node';
+						Object.assign(shell.style, { position: 'relative', display: 'block', width: `${targetWidth}px`, height: 'auto', minHeight: '0', overflow: 'visible' });
+						shell.style.setProperty('--canvas-node-width', `${targetWidth}px`);
+						const content = calibrationContent.cloneNode(false);
+						content.removeAttribute('id');
+						content.removeAttribute('style');
+						content.classList.add('canvas-node-content', 'markdown-embed');
+						Object.assign(content.style, { width: '100%', height: 'auto', minHeight: '0', overflow: 'visible', position: 'relative' });
+						const embedContent = calibrationEmbedContent.cloneNode(false);
+						embedContent.removeAttribute('id');
+						embedContent.removeAttribute('style');
+						embedContent.classList.add('markdown-embed-content');
+						Object.assign(embedContent.style, { height: 'auto', minHeight: '0', overflow: 'visible' });
+						const card = calibrationCard.cloneNode(false);
+						card.removeAttribute('id');
+						card.removeAttribute('style');
+						card.classList.add('markdown-preview-view', 'markdown-rendered');
+						Object.assign(card.style, { height: 'auto', minHeight: '0', overflow: 'visible' });
+						const sizer = calibrationSizer.cloneNode(false);
+						sizer.removeAttribute('id');
+						sizer.removeAttribute('style');
+						sizer.classList.add('markdown-preview-sizer');
+						Object.assign(sizer.style, { boxSizing: 'border-box', height: 'auto', minHeight: '0', overflow: 'visible', padding: 'var(--size-4-1)' });
+						card.appendChild(sizer);
+						embedContent.appendChild(card);
+						content.appendChild(embedContent);
+						shell.appendChild(content);
+						makeInert(shell);
+						host.appendChild(shell);
+						items.push({ node, estimated, targetWidth, shell, card, sizer, probed: [], width: targetWidth });
+					}
+					await Promise.all(items.map((item) =>
+						import_obsidian5.MarkdownRenderer.renderMarkdown(String(item.node.text || ''), item.sizer, sourcePath, component)
+					));
+					for (const item of items) this.liveSizing.applyPreviewGeometry(item.sizer);
 					await nextFrame();
-					const probed = [];
-					const probe = (element, declarations) => {
-						probed.push([element, element.getAttribute('style')]);
-						for (const [property, value] of declarations) element.style.setProperty(property, value, 'important');
-					};
-					for (const table of sizer.querySelectorAll('table')) {
-						probe(table, [['width', 'max-content'], ['max-width', 'none'], ['table-layout', 'auto']]);
-						for (const cell of table.querySelectorAll('th, td'))
-							probe(cell, [['max-width', 'none'], ['white-space', 'nowrap'], ['overflow', 'visible'], ['text-overflow', 'clip']]);
+					if (!isCurrent()) return result;
+
+					let anyTable = false;
+					for (const item of items) {
+						const tables = item.sizer.querySelectorAll('table');
+						if (tables.length === 0) continue;
+						anyTable = true;
+						const probe = (element, declarations) => {
+							item.probed.push([element, element.getAttribute('style')]);
+							for (const [property, value] of declarations) element.style.setProperty(property, value, 'important');
+						};
+						for (const table of tables) {
+							probe(table, [['width', 'max-content'], ['max-width', 'none'], ['table-layout', 'auto']]);
+							for (const cell of table.querySelectorAll('th, td'))
+								probe(cell, [['max-width', 'none'], ['white-space', 'nowrap'], ['overflow', 'visible'], ['text-overflow', 'clip']]);
+						}
 					}
-					await nextFrame();
-					let intrinsicWidth = estimated.contentKind === 'text' ? this.liveSizing.measureIntrinsicWidth(sizer) + calibrationChromeWidth : 0;
-					for (const element of [sizer, ...sizer.querySelectorAll('*')]) {
-						const tagName = String(element.tagName || '').toLowerCase();
-						const clientWidth = Number(element.clientWidth || 0);
-						const scrollWidth = Number(element.scrollWidth || 0);
-						if (clientWidth > 0 && scrollWidth > clientWidth + 1) intrinsicWidth = Math.max(intrinsicWidth, targetWidth + scrollWidth - clientWidth);
-						if (/^(?:table|img|video|audio|iframe|embed|object)$/.test(tagName)) intrinsicWidth = Math.max(intrinsicWidth, Number(element.scrollWidth || 0) + Math.max(0, targetWidth - Number(card.clientWidth || 0)), Number(element.offsetWidth || 0) + Math.max(0, targetWidth - Number(card.clientWidth || 0)));
-					}
-					for (const [element, styleText] of probed) {
-						if (styleText === null) element.removeAttribute('style');
-						else element.setAttribute('style', styleText);
-					}
-					let width = estimated.contentKind === 'text' ? Math.min(maxWidth, Math.max(minWidth, estimated.width)) : Math.min(maxWidth, Math.max(minWidth, estimated.width, Math.ceil(intrinsicWidth / 10) * 10 || 0));
-					shell.style.width = `${width}px`;
-					shell.style.setProperty('--canvas-node-width', `${width}px`);
-					for (let pass = 0; pass < 4; pass++) {
+					if (anyTable) {
 						await nextFrame();
-						const overflow = this.liveSizing.measureHorizontalOverflow(card);
-						if (overflow <= 0 || width >= maxWidth) break;
-						const nextWidth = Math.min(maxWidth, width + Math.ceil(overflow));
-						if (nextWidth <= width) break;
-						width = nextWidth;
-						shell.style.width = `${width}px`;
-						shell.style.setProperty('--canvas-node-width', `${width}px`);
+						if (!isCurrent()) return result;
 					}
-					const intrinsicHeight = this.liveSizing.measureIntrinsicHeight(sizer);
-					const oneLineHeight = this.liveSizing.minimumTextHeight(sizer);
-					const height = Math.min(maxHeight, Math.max(oneLineHeight, intrinsicHeight || this.liveSizing.measureContentHeight(sizer) || fallbackHeight) + calibrationChromeHeight);
-					if (isCurrent()) result.set(node.id, { width: Math.round(width), height });
+
+					let activeOverflow = [];
+					for (const item of items) {
+						let intrinsicWidth = item.estimated.contentKind === 'text'
+							? this.liveSizing.measureIntrinsicWidth(item.sizer) + calibrationChromeWidth
+							: 0;
+						for (const element of [item.sizer, ...item.sizer.querySelectorAll('*')]) {
+							const tagName = String(element.tagName || '').toLowerCase();
+							const clientWidth = Number(element.clientWidth || 0);
+							const scrollWidth = Number(element.scrollWidth || 0);
+							if (clientWidth > 0 && scrollWidth > clientWidth + 1)
+								intrinsicWidth = Math.max(intrinsicWidth, item.targetWidth + scrollWidth - clientWidth);
+							if (/^(?:table|img|video|audio|iframe|embed|object)$/.test(tagName))
+								intrinsicWidth = Math.max(
+									intrinsicWidth,
+									Number(element.scrollWidth || 0) + Math.max(0, item.targetWidth - Number(item.card.clientWidth || 0)),
+									Number(element.offsetWidth || 0) + Math.max(0, item.targetWidth - Number(item.card.clientWidth || 0))
+								);
+						}
+						for (const [element, styleText] of item.probed) {
+							if (styleText === null) element.removeAttribute('style');
+							else element.setAttribute('style', styleText);
+						}
+						item.width = item.estimated.contentKind === 'text'
+							? Math.min(maxWidth, Math.max(minWidth, item.estimated.width))
+							: Math.min(maxWidth, Math.max(minWidth, item.estimated.width, Math.ceil(intrinsicWidth / 10) * 10 || 0));
+						item.shell.style.width = `${item.width}px`;
+						item.shell.style.setProperty('--canvas-node-width', `${item.width}px`);
+						activeOverflow.push(item);
+					}
+					for (let pass = 0; pass < 4 && activeOverflow.length > 0; pass++) {
+						await nextFrame();
+						if (!isCurrent()) return result;
+						const nextOverflow = [];
+						for (const item of activeOverflow) {
+							const overflow = this.liveSizing.measureHorizontalOverflow(item.card);
+							if (overflow <= 0 || item.width >= maxWidth) continue;
+							const nextWidth = Math.min(maxWidth, item.width + Math.ceil(overflow));
+							if (nextWidth <= item.width) continue;
+							item.width = nextWidth;
+							item.shell.style.width = `${item.width}px`;
+							item.shell.style.setProperty('--canvas-node-width', `${item.width}px`);
+							nextOverflow.push(item);
+						}
+						activeOverflow = nextOverflow;
+					}
+					for (const item of items) {
+						const intrinsicHeight = this.liveSizing.measureIntrinsicHeight(item.sizer);
+						const oneLineHeight = this.liveSizing.minimumTextHeight(item.sizer);
+						const height = Math.min(maxHeight, Math.max(oneLineHeight, intrinsicHeight || this.liveSizing.measureContentHeight(item.sizer) || fallbackHeight) + calibrationChromeHeight);
+						if (isCurrent()) result.set(item.node.id, { width: Math.round(item.width), height });
+					}
 				} finally {
-					shell?.remove();
+					for (const item of items) item.shell?.remove();
 				}
 			}
 			return result;
@@ -4247,15 +4402,28 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 	async rebuildMarkdownSyncIndex() {
 		this.markdownSyncIndex.clear();
 		if (!this.markdownOwnership?.isValid?.()) return 0;
-		const files = (this.app.vault.getFiles?.() || [])
-			.filter((file) => file instanceof import_obsidian5.TFile && file.extension === 'canvas')
-			.slice(0, 5000);
+		// Only canvas paths recorded in ownership can resolve a verified sync link,
+		// so reading those exact files avoids scanning thousands of unrelated canvases on startup.
+		const ownedPaths = new Set();
+		for (const record of this.markdownOwnership.records || []) {
+			if (record.kind === 'markdown' && record.canvasPath)
+				ownedPaths.add(record.canvasPath);
+		}
+		if (ownedPaths.size === 0) return 0;
+		const files = [];
+		for (const canvasPath of ownedPaths) {
+			const file = this.app.vault.getAbstractFileByPath?.(canvasPath);
+			if (file instanceof import_obsidian5.TFile && file.extension === 'canvas')
+				files.push(file);
+		}
 		let indexed = 0;
 		for (let start = 0; start < files.length; start += 16) {
 			const batch = files.slice(start, start + 16);
 			const results = await Promise.all(batch.map(async (file) => {
 				try {
-					const data = JSON.parse(await this.app.vault.cachedRead(file));
+					const text = await this.app.vault.cachedRead(file);
+					if (typeof text !== 'string' || !text.includes('mindmapMarkdownSync')) return false;
+					const data = JSON.parse(text);
 					const rawLink = data?.mindmapMarkdownSync;
 					if (!rawLink || typeof rawLink !== 'object') return false;
 					const resolved = await resolveMarkdownSyncLink(
@@ -4354,7 +4522,11 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 		const canvasFile = this.app.vault.getAbstractFileByPath(canvasPath);
 		if (!(canvasFile instanceof import_obsidian5.TFile))
 			return { ok: false, reason: LINK_REASON.MISSING_TARGET };
-		const owned = resolvedLink || await this.resolveMarkdownLinkForCanvas(canvas);
+		const owned = resolvedLink?.ok
+			? resolvedLink
+			: (resolvedLink?.file && resolvedLink?.path
+				? { ok: true, link: resolvedLink }
+				: await this.resolveMarkdownLinkForCanvas(canvas));
 		if (!owned?.ok) return owned || { ok: false, reason: LINK_REASON.NO_LINK };
 		const source = owned.link.file;
 		const markdownPath = owned.link.path;
@@ -4797,8 +4969,9 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 			}
 			if (this.settings.autoColor) this.branchColors.applyColors(canvas);
 			this.updateGroupBounds(canvas);
+			const finalGroupIds = this.canvasApi.getGraphQuery?.(canvas)?.groupIds || getGroupIds(canvas);
 			const nodes = Array.from(canvas.nodes.values()).filter(
-				(node) => !getGroupIds(canvas).has(node.id)
+				(node) => !finalGroupIds.has(node.id)
 			);
 			await this.validateMediaLinks(canvas, nodes, false);
 			canvas.requestSave();
@@ -4933,10 +5106,10 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 			if (!upserted.ok) continue;
 			migratedLinks.set(record.canvasPath, issued.link);
 		}
-		const canvasFiles = (this.app.vault.getFiles?.() || []).filter(
-			(file) => file instanceof import_obsidian5.TFile && file.extension === 'canvas'
-		);
-		for (const file of canvasFiles) {
+		if (migratedLinks.size === 0) return;
+		for (const canvasPath of migratedLinks.keys()) {
+			const file = this.app.vault.getAbstractFileByPath?.(canvasPath);
+			if (!(file instanceof import_obsidian5.TFile) || file.extension !== 'canvas') continue;
 			const openCanvas = this.getOpenCanvasByPath(file.path);
 			try {
 				const data = openCanvas
@@ -6435,18 +6608,41 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 			return { ok: false, reason: LINK_REASON.FAILED, error };
 		}
 	}
-	updateNodeTypeAttributes(canvas) {
+	updateNodeTypeAttributes(canvas, targetNodes = null) {
 		if (!canvas || !canvas.nodes) return;
 		const graph = this.canvasApi?.getGraphQuery?.(canvas) || null;
-		for (const node of canvas.nodes.values()) {
+		const setAttrIfChanged = (el, name, value) => {
+			if (el.getAttribute?.(name) !== value) el.setAttribute(name, value);
+		};
+		const removeAttrIfPresent = (el, name) => {
+			if (el.hasAttribute ? el.hasAttribute(name) : el.getAttribute?.(name) !== null)
+				el.removeAttribute(name);
+		};
+		const toggleClassIfChanged = (el, cls, want) => {
+			const has = typeof el.hasClass === 'function'
+				? Boolean(el.hasClass(cls))
+				: (typeof el.classList?.contains === 'function' ? Boolean(el.classList.contains(cls)) : null);
+			if (has === want) return;
+			if (typeof el.toggleClass === 'function') el.toggleClass(cls, want);
+			else el.classList?.toggle(cls, want);
+		};
+		const nodes = targetNodes || canvas.nodes.values();
+		for (const node of nodes) {
 			if (!node || !node.nodeEl) continue;
-			const nodeFilePath = canvasNodeFilePath(node);
-			const nodeUrl = canvasNodeUrl(node);
+			// Skip hidden collapsed descendants; they are decorated when expanded.
+			if (
+				node.nodeEl.hasClass?.('tomindmap-collapsed-hidden') ||
+				node.nodeEl.classList?.contains?.('tomindmap-collapsed-hidden')
+			) continue;
 			const nodeData = canvasNodeUnknownData(node);
+			const nodeFilePath = node.file
+				? (typeof node.file === 'string' ? node.file : node.file.path || '')
+				: (node.unknownData?.file || nodeData.file || node.filePath || '');
+			const nodeUrl = node.url || node.unknownData?.url || nodeData.url || '';
 			const titleOnly = !!nodeData[TOMINMAP_TITLE_ONLY];
 			const type = nodeFilePath
 				? 'file'
-				: node.unknownData?.type === 'group' || node.type === 'group'
+				: node.unknownData?.type === 'group' || nodeData.type === 'group' || node.type === 'group'
 					? 'group'
 					: nodeUrl
 						? 'link'
@@ -6488,71 +6684,30 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 			const isRootTopic =
 				type === 'text' &&
 				(graph?.incomingEdgesOf(node)?.length || 0) === 0;
-			for (const element of new Set([
-				node.nodeEl,
-				shell,
-				controlsOwner
-			])) {
+			const targets = [node.nodeEl];
+			if (shell && shell !== node.nodeEl) targets.push(shell);
+			if (controlsOwner && controlsOwner !== node.nodeEl && controlsOwner !== shell)
+				targets.push(controlsOwner);
+			const cardTitle = titleOnly ? (nodeData[TOMINMAP_CARD_TITLE] || titleOnlyCardTitle(node)) : '';
+			const cardKind = titleOnly ? (nodeData[TOMINMAP_CARD_KIND] || 'note') : '';
+			for (let i = 0; i < targets.length; i++) {
+				const element = targets[i];
 				if (!element || typeof element.setAttribute !== 'function') continue;
-				element.setAttribute('data-node-type', type);
+				setAttrIfChanged(element, 'data-node-type', type);
 				if (titleOnly) {
-					element.setAttribute(
-						'data-tomindmap-card-title',
-						nodeData[TOMINMAP_CARD_TITLE] || titleOnlyCardTitle(node)
-					);
-					element.setAttribute(
-						'data-tomindmap-card-kind',
-						nodeData[TOMINMAP_CARD_KIND] || 'note'
-					);
-					element.setAttribute(
-						'aria-label',
-						`${nodeData[TOMINMAP_CARD_TITLE] || titleOnlyCardTitle(node)} — open linked file`
-					);
+					setAttrIfChanged(element, 'data-tomindmap-card-title', cardTitle);
+					setAttrIfChanged(element, 'data-tomindmap-card-kind', cardKind);
+					setAttrIfChanged(element, 'aria-label', `${cardTitle} — open linked file`);
 				} else {
-					element.removeAttribute('data-tomindmap-card-title');
-					element.removeAttribute('data-tomindmap-card-kind');
-					element.removeAttribute('aria-label');
+					removeAttrIfPresent(element, 'data-tomindmap-card-title');
+					removeAttrIfPresent(element, 'data-tomindmap-card-kind');
+					removeAttrIfPresent(element, 'aria-label');
 				}
-				if (typeof element.toggleClass === 'function') {
-					element.toggleClass(
-						'tomindmap-plain-card',
-						type === 'text'
-					);
-					element.toggleClass(
-						'tomindmap-resizable-content',
-						type !== 'text'
-					);
-					element.toggleClass(ROOT_TOPIC_CLASS, isRootTopic);
-					element.toggleClass(
-						'tomindmap-title-only-card',
-						titleOnly && element === shell
-					);
-					element.toggleClass(
-						'tomindmap-file-card',
-						type === 'file' && element === shell
-					);
-				} else {
-					element.classList?.toggle(
-						'tomindmap-plain-card',
-						type === 'text'
-					);
-					element.classList?.toggle(
-						'tomindmap-resizable-content',
-						type !== 'text'
-					);
-					element.classList?.toggle(
-						ROOT_TOPIC_CLASS,
-						isRootTopic
-					);
-					element.classList?.toggle(
-						'tomindmap-title-only-card',
-						titleOnly && element === shell
-					);
-					element.classList?.toggle(
-						'tomindmap-file-card',
-						type === 'file' && element === shell
-					);
-				}
+				toggleClassIfChanged(element, 'tomindmap-plain-card', type === 'text');
+				toggleClassIfChanged(element, 'tomindmap-resizable-content', type !== 'text');
+				toggleClassIfChanged(element, ROOT_TOPIC_CLASS, isRootTopic);
+				toggleClassIfChanged(element, 'tomindmap-title-only-card', titleOnly && element === shell);
+				toggleClassIfChanged(element, 'tomindmap-file-card', type === 'file' && element === shell);
 			}
 		}
 	}
@@ -6835,6 +6990,7 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 				!!canvasNodeUrl(node) ||
 				hasAsyncRenderableContent(node.text));
 		const setMindmapDragging = (active) => {
+			this.isDraggingMindmap = Boolean(active);
 			if (typeof wrapper.toggleClass === 'function')
 				wrapper.toggleClass('tomindmap-node-dragging', active);
 			else wrapper.classList?.toggle('tomindmap-node-dragging', active);
@@ -6858,9 +7014,13 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 		};
 		const moveSubtreeWithDraggedNode = (node) => {
 			restoreDraggedMove();
-			draggedDescendants = this.collectSubtreeNodes(canvas, node).filter(
-				(candidate) => candidate.id !== node.id
-			);
+			// During live 60fps drag frames, only move visible descendants; hidden
+			// collapsed descendants do not need per-frame DOM/canvas updates.
+			draggedDescendants = typeof this.canvasApi.getVisibleDescendantNodes === 'function'
+				? this.canvasApi.getVisibleDescendantNodes(canvas, node)
+				: this.collectSubtreeNodes(canvas, node).filter(
+					(candidate) => candidate.id !== node.id
+				);
 			if (draggedDescendants.length === 0) return;
 			const original = node.moveTo;
 			draggedMoveTo = {
@@ -6871,7 +7031,8 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 				const dx = position.x - node.x;
 				const dy = position.y - node.y;
 				original.call(node, position);
-				for (const descendant of draggedDescendants) {
+				for (let i = 0; i < draggedDescendants.length; i++) {
+					const descendant = draggedDescendants[i];
 					descendant.moveTo({
 						x: descendant.x + dx,
 						y: descendant.y + dy
@@ -6963,8 +7124,8 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 		);
 
 		const onPointerMove = (event) => {
-			if (!this.isMindmapCanvas(canvas)) return;
 			if (!draggedNode || !dragStartPos) return;
+			if (!this.isMindmapCanvas(canvas)) return;
 			latestPointerPosition = canvas.posFromEvt(event);
 			if (!dragThresholdPassed) {
 				const pointerMoved = dragPointerStart
@@ -7776,12 +7937,12 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 		canvas.requestSave();
 		this.trackedTimeout(() => {
 			if (this.unloaded) return;
-			if (!canvas.nodes.has(node.id)) return;
+			if (!canvas.nodes.has(node.id) || node.isEditing) return;
 			if (this.canvasApi.getActiveCanvas() === canvas) {
 				node.startEditing();
 			} else {
 				this.trackedTimeout(() => {
-					if (this.unloaded) return;
+					if (this.unloaded || node.isEditing) return;
 					if (this.canvasApi.getActiveCanvas() === canvas && canvas.nodes.has(node.id)) {
 						node.startEditing();
 					}
@@ -8369,11 +8530,15 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 	 */
 	decorateLinkTopic(shell, preview) {
 		// Most topics are not links; skip DOM queries for cards never decorated.
-		if (!preview && !shell?.classList?.contains?.('tomindmap-link-topic')) return;
-		// The card lives only in the node container. A node that has not
-		// mounted its container yet is decorated on the next pass instead.
+		const hasLinkClass =
+			Boolean(shell?.classList?.contains?.('tomindmap-link-topic')) ||
+			Boolean(shell?.hasClass?.('tomindmap-link-topic'));
+		if (!preview && !hasLinkClass) return;
+		// The card lives only in the node container. Only hide the native
+		// content once the container exists to host the preview overlay so a
+		// virtualized card never flashes or stalls as a blank box.
 		const host = shell?.querySelector?.('.canvas-node-container') || null;
-		shell?.toggleClass?.('tomindmap-link-topic', !!preview);
+		shell?.toggleClass?.('tomindmap-link-topic', Boolean(preview && host));
 		const cards = Array.from(shell?.querySelectorAll?.('.tomindmap-link-preview') || []);
 		const existing = cards.find((card) => card.parentElement === host) || null;
 		for (const card of cards) if (card !== existing) card.remove();
@@ -9434,14 +9599,14 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 	isMindmapCanvas(canvas) {
 		try {
 			if (!canvas) return false;
+			if (canvas.data && typeof canvas.data === 'object' && typeof canvas.data.mindmap === 'boolean') {
+				return canvas.data.mindmap;
+			}
 			if (typeof canvas.getData === 'function') {
 				const data = canvas.getData();
 				if (data && typeof data === 'object') {
 					if (typeof data.mindmap === 'boolean') return data.mindmap;
 				}
-			}
-			if (canvas.data && typeof canvas.data === 'object' && typeof canvas.data.mindmap === 'boolean') {
-				return canvas.data.mindmap;
 			}
 			return this.settings.defaultMindmapMode;
 		} catch (_) {
@@ -9690,12 +9855,13 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 				this.unloaded ||
 				this.interceptedCanvas !== canvas ||
 				!canvas.nodes?.has?.(node.id) ||
-				canvas.nodes.get(node.id) !== node
+				canvas.nodes.get(node.id) !== node ||
+				node.isEditing
 			)
 				return;
 			node.nodeEl?.removeClass?.('tomindmap-navigation-selected');
 			node.startEditing?.();
-		}, 50);
+		}, 16);
 	}
 	/** Schedule a setTimeout that is automatically cancelled on unload/canvas switch. */
 	trackedTimeout(callback, ms) {
@@ -9906,20 +10072,35 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 		this.__menuPatched = false;
 	}
 
-	scheduleCollapsedSync(canvas, delays = [20, 60, 150, 300, 600, 1200]) {
+	scheduleCollapsedSync(canvas, delays = [60, 250]) {
 		if (!canvas) return;
+		const previous = this.collapsedSyncTimers.get(canvas);
+		if (previous) {
+			if (previous.raf !== null && typeof cancelAnimationFrame === 'function') {
+				cancelAnimationFrame(previous.raf);
+				this.pendingRafs.delete(previous.raf);
+			}
+			for (const timer of previous.timers) {
+				clearTimeout(timer);
+				this.pendingTimers.delete(timer);
+			}
+		}
+		const record = { raf: null, timers: [] };
+		this.collapsedSyncTimers.set(canvas, record);
 		if (typeof requestAnimationFrame !== 'undefined') {
-			requestAnimationFrame(() => {
+			record.raf = this.trackedRaf(() => {
+				record.raf = null;
 				if (this.unloaded || !this.isMindmapCanvas(canvas)) return;
 				MindmapActions.syncCollapsedVisibility(canvas);
 			});
 		}
 		for (const delay of delays) {
-			setTimeout(() => {
+			const timer = this.trackedTimeout(() => {
 				if (this.unloaded || !this.isMindmapCanvas(canvas)) return;
 				if (canvas.wrapperEl && !canvas.wrapperEl.isConnected) return;
 				MindmapActions.syncCollapsedVisibility(canvas);
 			}, delay);
+			record.timers.push(timer);
 		}
 	}
 
@@ -9954,11 +10135,13 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 		}
 		if (!proto || typeof proto.setData !== 'function') return;
 		this.__canvasProtoPatched = true;
+		this._patchedCanvasProto = proto;
 		const self = this;
 		const origProtoSetData = proto.setData;
 		this.__origCanvasProtoSetData = origProtoSetData;
 		proto.setData = function (...args) {
 			const result = origProtoSetData.apply(this, args);
+			if (this.__tomindmapOwnSetData) return result;
 			try {
 				if (self.isMindmapCanvas(this)) {
 					this.wrapperEl?.toggleClass?.('tomindmap-mindmap-mode', true);
@@ -9977,16 +10160,19 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 	unpatchCanvasPrototype() {
 		if (!this.__canvasProtoPatched) return;
 		if (this.__origCanvasProtoSetData) {
-			const leaves = this.app.workspace?.getLeavesOfType?.('canvas') || [];
-			for (const leaf of leaves) {
-				if (leaf.view?.canvas) {
-					const proto = Object.getPrototypeOf(leaf.view.canvas);
-					if (proto && proto.setData === this.__origCanvasProtoSetData) {
-						// already original
-					} else if (proto) {
-						proto.setData = this.__origCanvasProtoSetData;
+			if (this._patchedCanvasProto) {
+				this._patchedCanvasProto.setData = this.__origCanvasProtoSetData;
+				this._patchedCanvasProto = null;
+			} else {
+				const leaves = this.app.workspace?.getLeavesOfType?.('canvas') || [];
+				for (const leaf of leaves) {
+					if (leaf.view?.canvas) {
+						const proto = Object.getPrototypeOf(leaf.view.canvas);
+						if (proto && proto.setData !== this.__origCanvasProtoSetData) {
+							proto.setData = this.__origCanvasProtoSetData;
+						}
+						break;
 					}
-					break;
 				}
 			}
 			this.__origCanvasProtoSetData = null;
@@ -10023,7 +10209,9 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 				}
 			}
 		}
-		if (this.settings.renameCreateCanvas && !restore) {
+		if (restore || !this.settings.renameCreateCanvas) {
+			for (const dispose of this._ribbonClickCleanups.splice(0)) dispose();
+		} else if (this.settings.renameCreateCanvas && !restore) {
 			if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
 				const candidateIcons = document.querySelectorAll(
 					'.side-dock-ribbon-action, .workspace-ribbon .clickable-icon, [aria-label*="canvas" i]'
@@ -10031,14 +10219,21 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 				for (const icon of candidateIcons) {
 					const label = icon.getAttribute?.('aria-label') || '';
 					if (/^(?:create\s+)?new\s+canvas$/i.test(label.trim())) {
+						const originalLabel = label;
 						icon.setAttribute?.('aria-label', 'Create new mind map');
 						if (!icon.__tomindmap_click_hooked) {
 							icon.__tomindmap_click_hooked = true;
-							icon.addEventListener('click', (e) => {
+							const onClick = (e) => {
 								e.preventDefault();
 								e.stopImmediatePropagation();
 								this.runAsync(() => this.createNewMindMap(), 'create new mind map');
-							}, true);
+							};
+							icon.addEventListener('click', onClick, true);
+							this._ribbonClickCleanups.push(() => {
+								icon.removeEventListener('click', onClick, true);
+								icon.__tomindmap_click_hooked = false;
+								icon.setAttribute?.('aria-label', originalLabel);
+							});
 						}
 					}
 				}
@@ -10203,24 +10398,29 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 				this.canvasApi.startEditing(canvas, root);
 			}
 			let focusAttempts = 0;
+			let focusedOnce = false;
 			const focusEditor = () => {
-				if (this.unloaded) return;
+				if (this.unloaded || focusedOnce) return;
 				const iframe = root.contentEl?.querySelector?.('iframe');
 				const container = iframe?.contentDocument || root.contentEl || root.nodeEl;
 				const cmContent = container?.querySelector?.('.cm-content');
 				const editorView = cmContent?.cmView?.view;
 				if (editorView) {
+					focusedOnce = true;
 					editorView.focus();
-					const end = editorView.state?.doc?.length || 0;
-					editorView.dispatch?.({ selection: { anchor: end, head: end } });
+					if (editorView.state?.doc?.length === 0) {
+						editorView.dispatch?.({ selection: { anchor: 0, head: 0 } });
+					}
 					return;
 				}
 				if (cmContent) {
+					focusedOnce = true;
 					cmContent.focus();
 					return;
 				}
 				const anyInput = container?.querySelector?.('textarea, input');
 				if (anyInput) {
+					focusedOnce = true;
 					anyInput.focus();
 					return;
 				}
@@ -10228,14 +10428,10 @@ var CanvasMindMapPlugin = class extends import_obsidian5.Plugin {
 					if (typeof root.startEditing === 'function' && !root.isEditing) {
 						root.startEditing();
 					}
-					setTimeout(focusEditor, 30);
+					this.trackedTimeout(focusEditor, 30);
 				}
 			};
 			focusEditor();
-			setTimeout(focusEditor, 40);
-			setTimeout(focusEditor, 100);
-			setTimeout(focusEditor, 250);
-			setTimeout(focusEditor, 500);
 		};
 		setTimeout(tryFocus, 50);
 

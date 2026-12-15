@@ -1971,12 +1971,27 @@ test("a link card keeps a single preview when it renders before its container", 
   const preview = (title) => ({ url: "https://campus.tum.de/", title, site: "campus.tum.de", image: "" });
 
   plugin.decorateLinkTopic(shell, preview("campus.tum.de"));
+  // Native content must not be hidden before .canvas-node-container mounts,
+  // or virtualized cards stall as blank empty boxes.
+  assert.equal(shell.classList.contains("tomindmap-link-topic"), false);
+
   const container = shell.appendChild(new El("canvas-node-container", doc));
   plugin.decorateLinkTopic(shell, preview("campus.tum.de"));
+  assert.equal(shell.classList.contains("tomindmap-link-topic"), true);
   plugin.decorateLinkTopic(shell, preview("Loaded title"));
 
   const cards = shell.querySelectorAll(".tomindmap-link-preview");
   assert.equal(cards.length, 1);
   assert.equal(cards[0].parentElement, container);
   assert.match(cards[0].getAttribute("data-key"), /Loaded title/);
+
+  // Simulates Obsidian unmounting and remounting .canvas-node-container during
+  // pan/zoom virtualization: re-decorating restores the preview in the fresh container.
+  container.remove();
+  const remounted = shell.appendChild(new El("canvas-node-container", doc));
+  plugin.decorateLinkTopic(shell, preview("Loaded title"));
+  const restored = shell.querySelectorAll(".tomindmap-link-preview");
+  assert.equal(restored.length, 1);
+  assert.equal(restored[0].parentElement, remounted);
+  assert.equal(shell.classList.contains("tomindmap-link-topic"), true);
 });
